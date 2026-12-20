@@ -23,24 +23,24 @@
     </svg>
     <span>SÚMULA <em>UFC</em></span>
   </a>
-  <nav id="nv"></nav>
-  <button type="button" class="lg" id="gs" aria-label="Buscar" title="Buscar (/ ou Ctrl+K)" style="margin-left:auto"><svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg></button>
-  <button type="button" class="lg" id="th" aria-label="Alternar tema" title="Obsidiana / Pergaminho KCD"><svg class="ico" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9z"/></svg></button>
+  <nav id="nv" aria-label="Navegação principal"></nav>
+  <button type="button" class="lg" id="gs" aria-label="Buscar" title="Buscar (/ ou Ctrl+K)" style="margin-left:auto"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg></button>
+  <button type="button" class="lg" id="th" aria-label="Alternar tema" title="Obsidiana / Pergaminho KCD"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9z"/></svg></button>
   <button type="button" class="lg" id="lg" aria-label="Alternar idioma (Português / Inglês)">PT</button>
 </header>
 <!-- Fase 3: sub-navegação do pilar atual (preenchida por js/router.js). -->
 <nav id="sub" aria-label="Sub-navegação"></nav>
-<main id="m"><p class="mu" style="padding:2rem 0">Carregando base de dados do UFC…</p></main>
+<main id="m"><p class="mu" role="status" aria-live="polite" style="padding:2rem 0">Carregando base de dados do UFC…</p></main>
 <footer id="ft"></footer>
 
 <script>
 window.addEventListener('error', function(e) {
   var el = document.getElementById('m');
-  if (el) el.innerHTML = '<div class="card" style="padding:1rem"><b class="dn">Erro JS detectado:</b><p class="mu sm">' + (e.message || e) + ' (linha ' + (e.lineno || '?') + ')</p></div>';
+  if (el) el.innerHTML = '<div class="card" role="alert" style="padding:1rem"><b class="dn">Erro JS detectado:</b><p class="mu sm">' + (e.message || e) + ' (linha ' + (e.lineno || '?') + ')</p></div>';
 });
 window.addEventListener('unhandledrejection', function(e) {
   var el = document.getElementById('m');
-  if (el) el.innerHTML = '<div class="card" style="padding:1rem"><b class="dn">Erro de Promise:</b><p class="mu sm">' + (e.reason && e.reason.message ? e.reason.message : e.reason) + '</p></div>';
+  if (el) el.innerHTML = '<div class="card" role="alert" style="padding:1rem"><b class="dn">Erro de Promise:</b><p class="mu sm">' + (e.reason && e.reason.message ? e.reason.message : e.reason) + '</p></div>';
 });
 </script>
 <script type="module" src="js/main.js"></script>
@@ -49,7 +49,7 @@ window.addEventListener('unhandledrejection', function(e) {
 setTimeout(function () {
   if (!window.__sumulaLoaded) {
     var el = document.getElementById('m');
-    if (el) el.innerHTML = '<div class="card" style="padding:1rem"><b>Módulo não carregou.</b><p class="mu sm">Este app usa ES Modules e não abre direto pelo arquivo (file://). Rode um servidor local (<code>python -m http.server 8000</code>) e abra http://localhost:8000 — ou acesse pelo GitHub Pages.</p></div>';
+    if (el) el.innerHTML = '<div class="card" role="alert" style="padding:1rem"><b>Módulo não carregou.</b><p class="mu sm">Este app usa ES Modules e não abre direto pelo arquivo (file://). Rode um servidor local (<code>python -m http.server 8000</code>) e abra http://localhost:8000 — ou acesse pelo GitHub Pages.</p></div>';
   }
 }, 8000);
 </script>
