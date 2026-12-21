@@ -14,6 +14,7 @@ import { vIdeal } from './views/ideal.js';
 import { vAudit, vLab, vSobre } from './views/lab.js';
 import { vRank } from './views/rankings.js';
 import { vBridge } from './views/bridge.js';
+import { vForecast } from './views/forecast.js';
 import { vSim } from './views/sim.js';
 import { setStudioTab } from './views/studio.js';
 import { vMatchmaker } from './views/games.js';
@@ -24,6 +25,7 @@ export const PILLARS = [
     ['central', () => T('Home', 'Início')],
     ['central/eventos', () => T('Events', 'Eventos')],
     ['central/previsoes', () => T('Predictions', 'Previsões')],
+    ['central/campeoes', () => T('Year-End Champs', 'Campeões 31/12')],
     ['central/ao-vivo', () => T('Live odds', 'Probabilidade ao vivo')],
     ['central/sherdog', () => T('Share', 'Compartilhar')],
   ]},
@@ -98,6 +100,7 @@ const VIEWS = {
   'central': () => vHome(),
   'central/eventos': () => vEvents(),
   'central/previsoes': () => vPrevisoes(),
+  'central/campeoes': () => vForecast(),
   'central/ao-vivo': () => vAoVivo(),
   'central/sherdog': (...a) => window.XV.sherdog(...a),
   'lutadores': () => vFighters(),

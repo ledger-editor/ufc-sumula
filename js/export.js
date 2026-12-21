@@ -99,6 +99,69 @@ export const XEXP = window.XEXP = (function () {
       sect(T('Striking signature', 'Assinatura de golpes'), (f.sig || []).map(s => [s[0], 0, s[1]]), it => Math.round(it[2] * 100) + '%');
       sect(T('Cardio: strikes per round', 'Cardio: golpes por round'), (f.cardio || []).map(s => [s[0], 0, s[2], CB]), it => String((f.cardio.find(c => c[0] === it[0]) || [])[1]));
     }
+    else if (body === 'forecast') {
+      const divisions = spec.forecast || [];
+      const photos = new Map();
+      await Promise.all(divisions.flatMap(d => d.candidates.map(async c => {
+        if (c.photo && !photos.has(c.photo)) photos.set(c.photo, await loadImg(c.photo));
+      })));
+      const gap = 18, cardW = (IW - gap) / 2, cardH = 360, top = y;
+      const drawAvatar = (x, img, name, X, Y, size) => {
+        oct(x, X, Y, size, size, Math.round(size * .22));
+        x.fillStyle = GD; x.fill();
+        x.save();
+        oct(x, X + 3, Y + 3, size - 6, size - 6, Math.round(size * .2));
+        x.clip();
+        x.fillStyle = S1; x.fillRect(X, Y, size, size);
+        if (img) {
+          try { x.drawImage(img, X + 3, Y + 3, size - 6, size - 6); } catch (e) {}
+        } else {
+          x.fillStyle = TX; x.font = `900 ${Math.round(size * .38)}px ${FD}`; x.textAlign = 'center';
+          x.fillText(String(name || '?').split(/\s+/).map(w => w[0]).slice(0, 2).join('').toUpperCase(), X + size / 2, Y + size * .66);
+        }
+        x.restore();
+      };
+      divisions.forEach((d, di) => {
+        const col = di % 2, row = Math.floor(di / 2);
+        const X0 = PAD + col * (cardW + gap), Y0 = top + row * (cardH + gap);
+        add((x, Y) => {
+          const yy = Y + Y0;
+          x.fillStyle = S1; x.fillRect(X0, yy, cardW, cardH);
+          x.strokeStyle = 'rgba(245,197,24,.45)'; x.lineWidth = 2; x.strokeRect(X0, yy, cardW, cardH);
+          x.fillStyle = GD; x.fillRect(X0, yy, cardW, 5);
+          x.textAlign = 'left'; x.fillStyle = GD; x.font = `800 20px ${FD}`;
+          x.fillText(trunc(x, `${d.kg} KG · ${String(d.division).toUpperCase()}`, cardW - 118), X0 + 18, yy + 34);
+          x.fillStyle = MU; x.font = `600 17px ${FB}`;
+          const sched = d.scheduled && d.scheduled.length
+            ? `${T('Booked', 'Marcada')}: ${d.scheduled.map(f => `${f.aName} × ${f.bName} · ${f.date}`).join(' | ')}`
+            : T(`No booked title bout · ~${d.expectedBouts.toFixed(1)} expected`, `Sem disputa marcada · ~${String(d.expectedBouts.toFixed(1)).replace('.', ',')} esperadas`);
+          wrapT(x, sched, cardW - 36).slice(0, 2).forEach((l, i) => x.fillText(l, X0 + 18, yy + 59 + i * 21));
+          x.textAlign = 'right'; x.fillStyle = GD; x.font = `900 34px ${FD}`;
+          x.fillText(d.candidates[0] ? `${d.candidates[0].pct.toFixed(1).replace('.', S.pt ? ',' : '.')}%` : '—', X0 + cardW - 18, yy + 38);
+          x.fillStyle = MU; x.font = `700 14px ${FB}`;
+          x.fillText(T('FAVORITE', 'FAVORITO'), X0 + cardW - 18, yy + 58);
+
+          d.candidates.slice(0, 3).forEach((c, ci) => {
+            const cy = yy + 100 + ci * 70;
+            if (ci) { x.strokeStyle = 'rgba(255,255,255,.08)'; x.lineWidth = 1; x.beginPath(); x.moveTo(X0 + 18, cy - 9); x.lineTo(X0 + cardW - 18, cy - 9); x.stroke(); }
+            drawAvatar(x, c.photo ? photos.get(c.photo) : null, c.name, X0 + 18, cy, 46);
+            x.textAlign = 'left'; x.fillStyle = TX; x.font = `800 23px ${FD}`;
+            x.fillText(trunc(x, `${ci === 0 ? '★ ' : ''}${String(c.name).toUpperCase()}${c.isChamp ? ' · ' + T('CHAMPION', 'CAMPEÃO') : ''}`, cardW - 164), X0 + 76, cy + 21);
+            x.fillStyle = MU; x.font = `500 17px ${FB}`;
+            wrapT(x, c.reason || '', cardW - 164).slice(0, 2).forEach((l, i) => x.fillText(l, X0 + 76, cy + 42 + i * 19));
+            x.textAlign = 'right'; x.fillStyle = GD; x.font = `900 27px ${FD}`;
+            x.fillText(`${c.pct.toFixed(1).replace('.', S.pt ? ',' : '.')}%`, X0 + cardW - 18, cy + 28);
+            x.fillStyle = S2; x.fillRect(X0 + 76, cy + 64, cardW - 164, 5);
+            x.fillStyle = GD; x.fillRect(X0 + 76, cy + 64, Math.max(4, (cardW - 164) * Math.min(1, c.pct / 100)), 5);
+          });
+
+          x.textAlign = 'left'; x.fillStyle = MU; x.font = `600 16px ${FB}`;
+          const foot = `${T('Champion retains', 'Campeão mantém')}: ${d.champPct.toFixed(1).replace('.', S.pt ? ',' : '.')}% · ${T('Cadence', 'Cadência')}: ${d.cadence.toFixed(1).replace('.', S.pt ? ',' : '.')}/${T('yr', 'ano')}${d.othersPct >= .5 ? ` · ${T('Others', 'Outros')}: ${d.othersPct.toFixed(1).replace('.', S.pt ? ',' : '.')}%` : ''}`;
+          x.fillText(trunc(x, foot, cardW - 36), X0 + 18, yy + cardH - 16);
+        });
+      });
+      y = top + Math.ceil(divisions.length / 2) * (cardH + gap) + 4;
+    }
     else { // tabela
       const cols = spec.cols || [], rows = (spec.rows || []).slice(0, 22), n = cols.length || (rows[0] || []).length, tw = []; m.font = `600 22px ${FB}`;
       for (let c = 0; c < n; c++) tw[c] = Math.min(330, Math.max(64, ...[cols[c], ...rows.map(r => r[c])].map(t => m.measureText(clean(t)).width + 22)));
