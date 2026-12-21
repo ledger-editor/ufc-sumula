@@ -147,8 +147,9 @@ export function drawUp() {
   if (window.XEXP) window.XEXP.attach();
 }
 
-export function runT(ids, d, hist) {
-  const E = getE(d), R = ids.map(id => rt(id, E, hist ? 'peak' : 'cur'));
+export function runT(ids, d, hist, P) {
+  /* Sem P = canônico público; Rankings passa a cópia exploratória. */
+  const E = getE(d, P), R = ids.map(id => rt(id, E, hist ? 'peak' : 'cur', P));
   if (R.some(x => !x)) return;
   const N = 20000, w = Array(8).fill(0), fin = Array(8).fill(0);
   const gs = () => Math.sqrt(-2 * Math.log(Math.random() + 1e-12)) * Math.cos(2 * Math.PI * Math.random()), ord = [0, 7, 3, 4, 1, 6, 2, 5];

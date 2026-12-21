@@ -97,9 +97,23 @@ export const XEXP = window.XEXP = (function () {
     `${T('Vacant', 'Vago')} ${intPct(d.vacantPct)}`,
     `${T('Roster-out', 'Fora do roster')}: ${excludedOf(d).replace(/\s*\([^)]*\)/g, '')}`,
   ].join(' · ');
-  const schedShort = d => (d.scheduled && d.scheduled.length)
-    ? `${schedKind(d.scheduled[0])} ${schedWhen(d.scheduled[0])}${d.scheduled.length > 1 ? ' +' + (d.scheduled.length - 1) : ''}`
-    : T('No booked bout', 'Sem disputa marcada');
+  /* Header curto do canto superior direito (social): máx. 20 caracteres,
+     sem truncar no meio. Ex.: Disputa anunciada, Eliminatória 23/01,
+     Contender 16/01, Disputa 30/01, Sem disputa. */
+  const schedShort = d => {
+    if (d.header) return clean(d.header).slice(0, 20);
+    const list = d.scheduled || [], f = list[0];
+    if (!f) return T('No booked bout', 'Sem disputa');
+    const date = shortDate(f.date), extra = '';
+    const head = f.announced ? T('Announced bout', 'Disputa anunciada')
+      : f.kind === 'title' ? T(`Title ${date}`, `Disputa ${date}`)
+      : f.kind === 'eliminator' ? T(`Eliminator ${date}`, `Eliminatória ${date}`)
+      : T(`Contender ${date}`, `Contender ${date}`);
+    if ((head + extra).length <= 20) return head + extra;
+    const compact = f.announced ? T('Announced', 'Anunciada')
+      : f.kind === 'eliminator' ? T(`Elim. ${date}`, `Elim. ${date}`) : head;
+    return (compact + extra).slice(0, 20);
+  };
   function drawAvatar(x, img, name, X, Y, size) {
     oct(x, X, Y, size, size, Math.round(size * .22)); x.fillStyle = GD; x.fill();
     x.save(); oct(x, X + 3, Y + 3, size - 6, size - 6, Math.round(size * .2)); x.clip();
@@ -183,7 +197,7 @@ export const XEXP = window.XEXP = (function () {
     const divHead = (x, d, X, Y, w, rightText, rightW, bigRight) => {
       x.textAlign = 'left'; x.fillStyle = GD; x.font = `800 21px ${FD}`;
       x.fillText(trunc(x, `${d.kg} KG · ${String(d.division || '').toUpperCase()}`, w - 32 - rightW), X + 16, Y + 32);
-      x.textAlign = 'right'; x.fillStyle = bigRight ? GD : MU; x.font = bigRight ? `900 34px ${FD}` : `600 14px ${FB}`;
+      x.textAlign = 'right'; x.fillStyle = bigRight ? GD : MU; x.font = bigRight ? `900 34px ${FD}` : `600 13px ${FB}`;
       x.fillText(trunc(x, rightText, rightW), X + w - 16, Y + (bigRight ? 38 : 30));
     };
 
@@ -210,7 +224,7 @@ export const XEXP = window.XEXP = (function () {
         add((x, Y) => {
           const yy = Y + Y0;
           cardShell(x, X0, yy, cardW, cardH);
-          divHead(x, d, X0, yy, cardW, schedShort(d), female ? 300 : 168);
+          divHead(x, d, X0, yy, cardW, schedShort(d), female ? 300 : 204);
           const metaH = 36, candTop = yy + 42, candH = cardH - 42 - metaH - 6;
           if (female) {
             const colGap = 16, colW = (cardW - 32 - (cands.length - 1) * colGap) / Math.max(1, cands.length);

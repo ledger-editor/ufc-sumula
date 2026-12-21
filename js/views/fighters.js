@@ -1,7 +1,7 @@
 /* js/views/fighters.js — Fase 2 (ES Modules). Telas Lutadores e Ficha do lutador. */
 import { $, M, S, T, U, av, empty, esc, fmt, lb, mid, name, num, photoOf, saveMe, styLabel } from '../state.js';
 import { ensureFighterDetail } from '../data.js';
-import { BONUS_USD, STD, TECHK, TG, agg, artsOf, bonusLine, bonusMap, bonusTot, dom, getE, hm, isTitle, originLabel, pc, precDefHtml, rLab, roundsProfile, sgn, techData, techName, wearStats } from '../models.js';
+import { BONUS_USD, CANONICAL_PARAMS, STD, TECHK, TG, agg, artsOf, bonusLine, bonusMap, bonusTot, dom, getE, hm, isTitle, originLabel, pc, precDefHtml, rLab, roundsProfile, sgn, techData, techName, wearStats } from '../models.js';
 import { jchip, rosterBadge } from '../ui.js';
 import { XEXP } from '../export.js';
 
@@ -56,6 +56,7 @@ export function vFighters() {
     <label>${T('Division', 'Divisão')}<select id="f-div"><option value="ALL">${T('All divisions', 'Todas as divisões')}</option>${STD.map(d => `<option value="${esc(d)}"${d === dvF ? ' selected' : ''}>${esc(d)}</option>`).join('')}</select></label>
   </div>
   <div id="l" style="margin-top:.6rem"></div>
+  <p class="mu sm">${T('Gym and style shown in the list are retrospective labels: the current camp and a career-to-date archetype, not necessarily the camp/style at the time of each past fight.', 'Academia e estilo na lista são rótulos retrospectivos: o camp atual e um arquétipo da carreira até hoje, não necessariamente o camp/estilo na época de cada luta passada.')}</p>
   <h2>${T('My data', 'Meus dados')}</h2><p class="mu sm">${T('Photos, notes and favorites live only in this browser. Export a backup so you never lose them.', 'Fotos, anotações e favoritos ficam só neste navegador. Exporte um backup para não perdê-los.')}</p>
   <div class="acts"><button id="ex">${T('Export backup', 'Exportar backup')}</button><label class="btn">${T('Import backup', 'Importar backup')}<input type="file" accept="application/json" id="im" hidden></label></div>`);
   const row = f => {
@@ -166,7 +167,7 @@ export async function vFighter(id) {
     const n = nm.get(f.id), lk = `#/event/${f.ev}/${f.id}`;
     let ex = `<span class="mu sm">${f.res === 'nc' ? T('no points', 'sem pontos') : T('outside scope', 'fora do escopo')}</span>`, sub = '';
     if (n) {
-      const q = n.gs[0].o, pc = 1 / (1 + Math.exp(q.r - n.r)), m = f.title ? 1 + S.P.title : 1;
+      const q = n.gs[0].o, pc = 1 / (1 + Math.exp(q.r - n.r)), m = isTitle(f) ? 1 + CANONICAL_PARAMS.title : 1;
       const dl = r === 'W' ? 40 * m * dom(f) * (1 - pc) : r === 'L' ? -40 * m * pc : 40 * m * (.5 - pc);
       ex = `<span style="text-align:right"><b class="${dl >= 0 ? 'up' : 'dn'}">${dl >= 0 ? '+' : ''}${dl.toFixed(1)}</b><br><span class="mu sm">${T('rating', 'nota')} ${el(n.r)}</span></span>`;
       sub = `, ${T('win chance', 'chance')} ${Math.round(pc * 100)}%, ${T('opponent then', 'rival na época')} ${el(q.r)}, ${T('opponent peak', 'pico do rival')} ${Math.round(E.RM.get(q.id).pk)}`;
@@ -196,6 +197,7 @@ export async function vFighter(id) {
   </div>` : '';
   const rkCard = (crk || opaHtml) ? `<div class="card" style="padding:.8rem 1.1rem"><b>${T('Advanced Metrics (OPA™) & Official UFC Ranking', 'Métricas Ajustadas (OPA™) & Ranking Oficial UFC')}</b>
     ${opaHtml}
+    ${(anF?.sty || p.team) ? `<p class="mu sm">${T('Retrospective labels: the tactical archetype summarizes the career to date and the gym is the current camp; neither is necessarily what applied before each past fight.', 'Rótulos retrospectivos: o arquétipo tático resume a carreira até hoje e a academia é o camp atual; nenhum dos dois é necessariamente o que valia antes de cada luta passada.')}</p>` : ''}
     ${crk ? `<div class="xg" style="margin-top:.4rem;border-top:1px solid var(--ln);padding-top:.4rem">${crk.cur_rank != null ? `<span>${T('Current Official Rank', 'Ranking Oficial Atual')}: <b>${crk.cur_rank === 0 ? '👑 ' + T('Champion', 'Campeão') : '#' + crk.cur_rank} (${esc(crk.cur_div)})</b></span>` : ''}${crk.p4p ? `<span>P4P: <b>#${crk.p4p}</b></span>` : ''}${crk.peak != null ? `<span>${T('Career Peak Rank', 'Melhor Posição Oficial')}: <b>${crk.peak === 0 ? T('Champion', 'Campeão') : '#' + crk.peak} (${esc(crk.peak_div)})</b></span>` : ''}<span>${T('Weeks in Top 15', 'Semanas no Top 15')}: <b>${crk.w15 || 0}</b></span>${crk.w5 ? `<span>${T('Weeks in Top 5', 'Semanas no Top 5')}: <b>${crk.w5}</b></span>` : ''}${crk.wp4p ? `<span>${T('Weeks in P4P', 'Semanas no P4P')}: <b>${crk.wp4p}</b></span>` : ''}${crk.next ? `<span>📅 ${T('Next / Status', 'Próxima / Status')}: <b>${esc(crk.next)}</b></span>` : ''}</div>` : ''}
   </div>` : '';
   const bonusCard = rkCard + bonusLine(id) + techCard(id);

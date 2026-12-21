@@ -5,11 +5,19 @@ export const M = h => { $('#m').innerHTML = h; if (window.XEXP) window.XEXP.atta
 
 export const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
+/* Configuração canônica pública: é a ÚNICA usada por probabilidades, Lab,
+   Simulador, Forecast e demais telas públicas. Congelada de propósito —
+   nenhum slider, localStorage ou tela pode alterá-la em runtime.
+   vol/fin/title alimentam o WHR; tw/min/act são os padrões públicos de
+   exibição (histórico/atividade). S.P abaixo é só a cópia exploratória
+   dos sliders da tela Rankings e nunca contamina o cálculo público. */
+export const CANONICAL_PARAMS = Object.freeze({vol:80, fin:1, title:.25, tw:1, min:1, act:2});
+
 export const S = {
   ev: [], fg: [], F: new Map(),
   ov: {merges:{}, div:{}, exclude:[]},
   meta: {},
-  P: {vol:80, fin:1, title:.25, tw:1, min:1, act:2},
+  P: {...CANONICAL_PARAMS},
   mode: 'cur', div: 'ALL', pt: true,
   sim: {a:'', b:'', m:'cur', d:'ALL'},
   ps: {}, cache: new Map(), lg: null,
@@ -17,7 +25,10 @@ export const S = {
   up: [], simLast: null
 };
 
-/* sumulaP4: o mínimo de lutas padrão caiu de 3 para 1; preferências antigas (P3) são aproveitadas, menos esse campo */
+/* sumulaP4 guarda SOMENTE a exploração dos sliders de Rankings (S.P).
+   Ela não é lida por probs()/lab()/getE() públicos, que usam
+   CANONICAL_PARAMS. O mínimo de lutas padrão caiu de 3 para 1;
+   preferências antigas (P3) são aproveitadas, menos esse campo. */
 try { const o = JSON.parse(localStorage.sumulaP4 || 'null'); if (o) Object.assign(S.P, o); else { const { min, ...r } = JSON.parse(localStorage.sumulaP3 || '{}'); Object.assign(S.P, r); } } catch {}
 
 try { Object.assign(S.me, JSON.parse(localStorage.sumulaMe || '{}')); } catch {}

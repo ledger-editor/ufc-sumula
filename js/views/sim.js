@@ -1,9 +1,92 @@
 /* js/views/sim.js — Fase 2 (ES Modules). Tela Simulador. */
 import { $, M, S, T, U, YR, av, esc, mid, styLabel } from '../state.js';
 import { ensureFighterDetail } from '../data.js';
-import { DIV_LBS, NONSTD, agg, f1, feat, getE, h2hHtml, inch, lab, lastName, lbsOf, league, massDelta, meth, pc, physDecay, pre, precDefRows, predLR, rates, roundsSimHtml, rt, sg, sigRows, sigShares, sr, tapeExtra, wearSimHtml, wearStats } from '../models.js';
+import { DIV_LBS, NONSTD, agg, f1, feat, getE, h2hHtml, inch, lab, lastName, lbsOf, league, massDelta, meth, pc, physDecay, pre, precDefRows, predLR, rates, roundsProfile, roundsSimHtml, rt, sg, sigRows, sigShares, sr, tapeExtra, wearSimHtml } from '../models.js';
 import { shareCard } from '../ui.js';
 import { xrayInto } from './xray.js';
+
+/* ---- Modelo de desfecho (funções puras, testáveis em tests/sim.test.mjs) ----
+   Hazards empíricos: analytics.json -> league.hazards.{ko,sub}[r] =
+   P(finalização naquele método no round r | luta chegou ao round r),
+   histórico completo do UFC exportado pelo analytics.py. O hazard total
+   do round é ko+sub (ex.: R1 0,1807+0,0997=0,2804; decisão em 3 rounds
+   ~48%, em 5 ~37%). Se a exportação faltar/estiver malformada, usa o
+   snapshot abaixo (valores de dez/2026) só como fallback documentado —
+   nunca como fonte primária. */
+export const FALLBACK_HAZARDS = [0.2804, 0.2234, 0.1419, 0.1297, 0.1063];
+
+export function empiricalHazards(an) {
+  const hz = an?.league?.hazards, ko = hz?.ko, sub = hz?.sub;
+  const ok = a => Array.isArray(a) && a.length >= 5 && a.slice(0, 5).every(v => Number.isFinite(v) && v >= 0 && v < 0.9);
+  if (!ok(ko) || !ok(sub)) return {hz: FALLBACK_HAZARDS, src: 'fallback'};
+  const tot = ko.slice(0, 5).map((v, i) => v + sub[i]);
+  if (!tot.every(v => v > 0.01 && v < 0.9)) return {hz: FALLBACK_HAZARDS, src: 'fallback'};
+  return {hz: tot, src: 'analytics'};
+}
+
+/* Retenção de cardio derivada de roundsProfile (fatia de golpes sig. no
+   R3 menos a do R1, só rounds completos; negativo = cai de ritmo).
+   wearStats() NÃO tem campo de retenção (só {min, head, wars, n}) — era
+   esse o bug do ajuste de altitude (wa.dr === undefined -> NaN em p).
+   Sem amostra mínima, cai para o stam do analytics (st-1). */
+export function cardioRetention(id, st) {
+  const R = roundsProfile(id).R, sh = i => R[i].c ? R[i].l / ((R[i].l + R[i].a) || 1) : null;
+  if (R[0].c >= 3 && R[2].c >= 3) return sh(2) - sh(0);
+  return (st || 1) - 1;
+}
+
+/* Desfecho conjunto sem usar p duas vezes.
+   Antes: hazard de finalização ∝ p (e 1-p) E vitória de round nos
+   juízes com o mesmo p — o favorito era contado em dobro e o total do
+   Monte Carlo não fechava com o p do topo da tela.
+   Agora p entra UMA vez, como P(A vence). Dentro de cada vitória, a
+   fração que termina antes dos juízes (phi) vem do perfil de método
+   (meth: KO+SUB dado que venceu), reescalada pela duração: phi cresce
+   na razão entre a taxa empírica de finalização em nRds e em 3 rounds
+   (F_n/F_3 dos hazards), de modo que um lutador mediano (f=0,52) fica
+   em ~52% de finalização nas vitórias em 3 rounds e ~63% em 5, igual
+   à liga. Os hazards empíricos dão o TIMING (peso de cada round,
+   inclinado pela retenção de cardio nos rounds finais) e a escala de
+   duração; a decisão é o resíduo exato p*(1-phiA) / (1-p)*(1-phiB).
+   Soma de todas as categorias = 1 e P(A) = p por construção. */
+export function finishModel({p, fA, fB, nRds, hz, envMult = 1, stA = 1, stB = 1}) {
+  const H = hz.slice(0, 5).map(v => Math.min(0.85, v * envMult));
+  const finRate = n => 1 - H.slice(0, n).reduce((s, h) => s * (1 - h), 1);
+  const scale = finRate(nRds) / finRate(3);
+  const phi = f => Math.max(0.02, Math.min(0.95, f * scale));
+  const phiA = phi(fA), phiB = phi(fB);
+  // peso de timing: P(finalização da liga no round r) = sobrevivência até r * hazard_r
+  const timing = st => {
+    let surv = 1; const w = [];
+    for (let r = 0; r < nRds; r++) {
+      const tilt = r >= 2 ? Math.pow(Math.max(0.5, Math.min(1.4, st)), r - 1) : 1;
+      w.push(surv * H[r] * tilt); surv *= (1 - H[r]);
+    }
+    const z = w.reduce((s, v) => s + v, 0) || 1;
+    return w.map(v => v / z);
+  };
+  const wA = timing(stA), wB = timing(stB);
+  const rdProbs = [], cats = [];
+  let totFinA = 0, totFinB = 0, cum = 0;
+  for (let r = 0; r < nRds; r++) {
+    const pa = p * phiA * wA[r], pb = (1 - p) * phiB * wB[r];
+    totFinA += pa; totFinB += pb; cum += pa + pb;
+    rdProbs.push([r + 1, pa, pb, 1 - cum]);
+    cats.push({side: 'A', kind: 'fin', round: r + 1, prob: pa}, {side: 'B', kind: 'fin', round: r + 1, prob: pb});
+  }
+  const decA = p * (1 - phiA), decB = (1 - p) * (1 - phiB);
+  cats.push({side: 'A', kind: 'dec', prob: decA}, {side: 'B', kind: 'dec', prob: decB});
+  return {rdProbs, cats, totFinA, totFinB, decA, decB, surv: decA + decB, phiA, phiB, leagueFin: finRate(nRds)};
+}
+
+/* Placar exibido CONDICIONAL a quem venceu na decisão: distribuição
+   cosmética fixa (não usa p de novo nem muda o vencedor). Aproximação
+   declarada: maioria 29-28/49-46, minoria varrida. */
+export function decScore(nRds, rnd = Math.random) {
+  const u = rnd();
+  const lost = nRds === 5 ? (u < 0.30 ? 0 : u < 0.75 ? 1 : 2) : (u < 0.38 ? 0 : 1);
+  return `${10 * nRds - lost}-${9 * nRds + lost}`;
+}
 
 export function pick(q, s) {
   const id = q[s], p = S.F.get(id);
@@ -47,8 +130,8 @@ export function simOut(q) {
     envAdj = Math.max(-.18, Math.min(.18, (grA - grB) * .06));
     envNote = T('25ft Apex cage: +finish & takedown pressure.', 'Octógono Apex 25 pés: maior pressão de quedas e finalizações.');
   } else if (xa && xb && env === 'alt') {
-    const wa = wearStats(q.a), wb = wearStats(q.b), ca = wa ? wa.dr : (stA - 1), cb = wb ? wb.dr : (stB - 1);
-    envAdj = Math.max(-.15, Math.min(.15, (ca - cb) * .25 + (xa.sl - xb.sl) * .02));
+    const ca = cardioRetention(q.a, stA), cb = cardioRetention(q.b, stB);
+    envAdj = Math.max(-.15, Math.min(.15, (ca - cb) * .6 + (xa.sl - xb.sl) * .02));
     envNote = T('High altitude (>1,500m): favors late-round cardio retention.', 'Altitude elevada (>1.500m): favorece retenção de cardio nos rounds finais.');
   }
   const rdsAdj = nRds === 5 ? Math.max(-.14, Math.min(.14, (stA - stB) * .35)) : 0;
@@ -68,7 +151,7 @@ export function simOut(q) {
     physAlert.push(`⏳ <b>${T('Physiological Age & Layoff Curve', 'Curva Fisiológica de Idade & Inatividade')}:</b> ${parts.join(' · ')}`);
   }
   if (styEdgeRec && styEdgeRec[1] >= 40) {
-    physAlert.push(`🧬 <b>${T('Style Matchup Matrix', 'Matriz Estilo vs. Estilo')}:</b> ${styLabel(anA.sty)} vs ${styLabel(anB.sty)} — ${T('Historical UFC edge', 'Histórico real no UFC')}: <b>${pc(styEdgeRec[2])}</b> (${styEdgeRec[0]}/${styEdgeRec[1]} ${T('fights', 'lutas')})`);
+    physAlert.push(`🧬 <b>${T('Style Matchup Matrix', 'Matriz Estilo vs. Estilo')}:</b> ${styLabel(anA.sty)} vs ${styLabel(anB.sty)} — ${T('Historical UFC edge', 'Histórico real no UFC')}: <b>${pc(styEdgeRec[2])}</b> (${styEdgeRec[0]}/${styEdgeRec[1]} ${T('fights', 'lutas')}) <span class="mu sm">${T('(retrospective labels: style is classified from the full career to date and the matrix includes past meetings — descriptive, not point-in-time; read with extra care in "career peak" mode)', '(rótulos retrospectivos: o estilo é classificado pela carreira inteira até hoje e a matriz inclui confrontos passados — descritivo, não ponto-no-tempo; cuidado redobrado no modo "pico da carreira")')}</span>`);
   }
   const physBanner = physAlert.length ? `<div class="card" style="padding:.65rem 1rem;border-left:3px solid var(--cb);margin-bottom:.5rem;font-size:.9rem">${physAlert.join('<br>')}</div>` : '';
   let quick = '';
@@ -118,46 +201,30 @@ export function simOut(q) {
   h += `<h2>${T('Projected matchup (per 15 minutes)', 'Projeção do confronto (a cada 15 minutos)')}</h2><div class="card" style="padding:.8rem 1.1rem">
   ${sr(T('Sig. strikes landed', 'Golpes sig. acertados'), f1(ja.sl), f1(jb.sl), ja.sl, jb.sl)}${sr(T('Takedowns', 'Quedas'), f1(ja.td), f1(jb.td), ja.td, jb.td)}${sr(T('Knockdowns', 'Knockdowns'), f1(ja.kd), f1(jb.kd), ja.kd, jb.kd)}${sr(T('Control time share', 'Fração de controle'), pc(ja.ctl), pc(jb.ctl), ja.ctl, jb.ctl)}</div>`;
   const ma = meth(oa, ob, G), mb = meth(ob, oa, G), nm = {KO:'KO/TKO', SUB:T('Submission', 'Finalização'), DEC:T('Decision', 'Decisão'), OTH:T('Other', 'Outro')};
-  // Modelo de Sobrevivência em Tempo Discreto (R1..nRds)
-  const baseHz = [0.165, 0.125, 0.095, 0.085, 0.080], envMult = env === 'apex' ? 1.08 : 1.0;
+  // Desfecho conjunto: hazards empíricos do analytics (league.hazards),
+  // p usado uma única vez — ver finishModel() no topo do arquivo.
+  const {hz, src: hzSrc} = empiricalHazards(S.an), envMult = env === 'apex' ? 1.08 : 1.0;
   const fA0 = Math.min(.92, ma.KO + ma.SUB), fB0 = Math.min(.92, mb.KO + mb.SUB);
-  let surv = 1.0, rdProbs = [], totFinA = 0, totFinB = 0;
-  for (let r = 0; r < nRds; r++) {
-    const stModA = r >= 2 ? Math.pow(stA, r - 1) : 1.0, stModB = r >= 2 ? Math.pow(stB, r - 1) : 1.0;
-    const hA = Math.min(.38, baseHz[r] * envMult * (fA0 / .52) * p * stModA);
-    const hB = Math.min(.38, baseHz[r] * envMult * (fB0 / .52) * (1 - p) * stModB);
-    const pFinA = surv * hA, pFinB = surv * hB;
-    totFinA += pFinA; totFinB += pFinB;
-    rdProbs.push([r + 1, pFinA, pFinB, surv]);
-    surv = Math.max(0.05, surv * (1 - hA - hB));
-  }
+  const fm = finishModel({p, fA: fA0, fB: fB0, nRds, hz, envMult, stA, stB});
+  const {rdProbs, totFinA, totFinB, surv} = fm;
   const koShA = (ma.KO + ma.SUB) > 0 ? ma.KO / (ma.KO + ma.SUB) : .6, koShB = (mb.KO + mb.SUB) > 0 ? mb.KO / (mb.KO + mb.SUB) : .6;
-  const decShA = (p - totFinA) > 0 ? (p - totFinA) : surv * p, decShB = Math.max(0, surv - decShA);
-  const mA_adj = {KO: totFinA * koShA, SUB: totFinA * (1 - koShA), DEC: decShA};
-  const mB_adj = {KO: totFinB * koShB, SUB: totFinB * (1 - koShB), DEC: decShB};
+  const mA_adj = {KO: totFinA * koShA, SUB: totFinA * (1 - koShA), DEC: fm.decA};
+  const mB_adj = {KO: totFinB * koShB, SUB: totFinB * (1 - koShB), DEC: fm.decB};
   h += `<h2>${T(`How it ends & Survival Curve (${nRds} Rounds)`, `Como termina & Curva de Sobrevivência (${nRds} Rounds)`)}</h2><div class="card" style="padding:.8rem 1.1rem">${['KO', 'SUB', 'DEC'].map(k => sr(nm[k], pc(mA_adj[k]), pc(mB_adj[k]), mA_adj[k], mB_adj[k])).join('')}
-  <div style="margin-top:.7rem;border-top:1px solid var(--ln);padding-top:.55rem"><b>⏱️ ${T('Round-by-Round Finish Hazard (KO/Sub)', 'Risco de Nocaute/Finalização Round a Round')}</b>
+  <div style="margin-top:.7rem;border-top:1px solid var(--ln);padding-top:.55rem"><b>⏱️ ${T('Finish probability by round (KO/Sub)', 'Probabilidade de interrupção por round (KO/Finalização)')}</b>
   ${rdProbs.map(([r, pa, pb]) => sr(`Round ${r}`, pc(pa), pc(pb), pa, pb)).join('')}</div>
-  <p class="mu sm">${T('Goes to the judges', 'Vai para os juízes (Decisão)')}: <b>${pc(surv)}</b>.${nRds === 5 ? ` ${T(`5-Round Championship shift vs 3 Rounds: ${esc(A.name)} ${pc(p3)} → ${pc(p)}.`, `Efeito 5 Rounds vs 3 Rounds: ${esc(A.name)} ${pc(p3)} → ${pc(p)}.`)}` : ''}</p></div>`;
-  // Simulação Monte Carlo (10.000 lutas round a round com transição de fadiga e placar dos juízes)
-  const mcCounts = new Map(), N_MC = 10000;
+  <p class="mu sm">${T('Goes to the judges', 'Vai para os juízes (Decisão)')}: <b>${pc(surv)}</b> (${T('league finish rate at this distance', 'taxa de finalização da liga nesta duração')}: ${pc(fm.leagueFin)}${hzSrc === 'fallback' ? `; ${T('empirical hazards unavailable, using documented fallback', 'hazards empíricos indisponíveis, usando fallback documentado')}` : ''}).${nRds === 5 ? ` ${T(`5-Round Championship shift vs 3 Rounds: ${esc(A.name)} ${pc(p3)} → ${pc(p)}.`, `Efeito 5 Rounds vs 3 Rounds: ${esc(A.name)} ${pc(p3)} → ${pc(p)}.`)}` : ''}</p></div>`;
+  // Monte Carlo: sorteia a categoria do desfecho conjunto (fm.cats), que já
+  // fecha com p; KO/Sub pelo perfil de método e placar condicional ao
+  // vencedor da decisão (decScore). Nenhum segundo uso de p por round.
+  const mcCounts = new Map(), N_MC = 10000, cumCats = [];
+  { let acc = 0; for (const c of fm.cats) { acc += c.prob; cumCats.push([acc, c]); } }
   for (let i = 0; i < N_MC; i++) {
-    let fin = null, rW_A = 0, rW_B = 0;
-    for (let r = 0; r < nRds; r++) {
-      const stModA = r >= 2 ? Math.pow(stA, r - 1) : 1.0, stModB = r >= 2 ? Math.pow(stB, r - 1) : 1.0;
-      const hA = Math.min(.38, baseHz[r] * envMult * (fA0 / .52) * p * stModA);
-      const hB = Math.min(.38, baseHz[r] * envMult * (fB0 / .52) * (1 - p) * stModB);
-      const u = Math.random();
-      if (u < hA) { fin = `${lastName(A.name)} ${Math.random() < koShA ? 'KO/TKO' : T('Sub', 'Fin.')} R${r + 1}`; break; }
-      if (u < hA + hB) { fin = `${lastName(B.name)} ${Math.random() < koShB ? 'KO/TKO' : T('Sub', 'Fin.')} R${r + 1}`; break; }
-      const pRdA = Math.max(.08, Math.min(.92, p + (r >= 2 ? (stA - stB) * .12 : 0)));
-      if (Math.random() < pRdA) rW_A++; else rW_B++;
-    }
-    if (!fin) {
-      const sc = rW_A > rW_B ? `${nRds * 10 - rW_B}-${nRds * 10 - rW_A}` : `${nRds * 10 - rW_A}-${nRds * 10 - rW_B}`;
-      const wNm = rW_A > rW_B ? lastName(A.name) : lastName(B.name);
-      fin = `${wNm} ${T('Dec', 'Dec.')} (${sc})`;
-    }
+    const u = Math.random(), c = (cumCats.find(([a]) => u < a) || cumCats[cumCats.length - 1])[1];
+    const wNm = lastName(c.side === 'A' ? A.name : B.name);
+    const fin = c.kind === 'fin'
+      ? `${wNm} ${Math.random() < (c.side === 'A' ? koShA : koShB) ? 'KO/TKO' : T('Sub', 'Fin.')} R${c.round}`
+      : `${wNm} ${T('Dec', 'Dec.')} (${decScore(nRds)})`;
     mcCounts.set(fin, (mcCounts.get(fin) || 0) + 1);
   }
   const topMc = [...mcCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6);
@@ -165,8 +232,8 @@ export function simOut(q) {
   <div class="card" style="padding:.8rem 1.1rem">${topMc.map(([lbl, cnt]) => {
     const pr = cnt / N_MC, isA = lbl.startsWith(lastName(A.name));
     return `<div class="sr" style="grid-template-columns:1fr 1fr auto;align-items:center"><b>${esc(lbl)}</b><i class="mb" style="margin:0"><b style="width:${Math.min(100, pr * 220)}%;background:${isA ? 'var(--gd)' : 'var(--cb)'}"></b></i><b style="color:${isA ? 'var(--gd)' : 'var(--cb)'}">${pc(pr)}</b></div>`;
-  }).join('')}<p class="mu sm" style="margin:.4rem 0 0">${T('10,000 simulated bouts modeling round-by-round finish hazards, stamina retention and 10-point must judge scorecards.', '10.000 lutas simuladas modelando risco de interrupção round a round, retenção de cardio e placares 10-9 dos juízes.')}</p></div>
-  <details class="card"><summary>${T('Method', 'Método')}</summary><p>${T('Win probability comes from the rating model (WHR) with uncertainty, physiological age/inactivity curve, cross-division mass prior, style matchup matrix and stamina adjustment for 5-round fights.', 'A probabilidade vem do modelo de notas (WHR) com incerteza, curva fisiológica de idade/inatividade, prior físico de massa corporal, matriz estilo vs. estilo e ajuste de cardio para 5 rounds.')}</p></details>`;
+  }).join('')}<p class="mu sm" style="margin:.4rem 0 0">${T('10,000 simulated bouts drawn from the joint outcome model above (empirical round hazards for timing, method profile for KO/Sub, scorecard conditional on the decision winner) — totals match the headline probability.', '10.000 lutas sorteadas do modelo de desfecho acima (hazards empíricos por round para o timing, perfil de método para KO/Finalização, placar condicional ao vencedor da decisão) — os totais fecham com a probabilidade do topo.')}</p></div>
+  <details class="card"><summary>${T('Method', 'Método')}</summary><p>${T('Win probability comes from the rating model (WHR) with uncertainty, physiological age/inactivity curve, cross-division mass prior, style matchup matrix (retrospective labels, see note above) and stamina adjustment for 5-round fights. Finish timing uses the empirical per-round hazards exported in analytics.json (league.hazards).', 'A probabilidade vem do modelo de notas (WHR) com incerteza, curva fisiológica de idade/inatividade, prior físico de massa corporal, matriz estilo vs. estilo (rótulos retrospectivos, ver nota acima) e ajuste de cardio para 5 rounds. O timing das finalizações usa os hazards empíricos por round exportados no analytics.json (league.hazards).')}</p></details>`;
   return h;
 }
 
@@ -237,5 +304,5 @@ export function models(q, p) {
   const ps0 = Math.min(1 - 1e-6, Math.max(1e-6, predLR(R.mF, {x: xS})));
   const ps = sg(Math.log(ps0 / (1 - ps0)) + md.mu), pe = predLR(R.mE, {x: xE}), bl = (p + ps) / 2, m = k => R.M.find(x => x.n === k).ll.toFixed(3);
   const row = (n, k, v) => `<div class="sr"><span style="color:var(--gd)">${pc(v)}</span><span class="lb">${n}${R.best === k ? ' ★' : ''}</span><span style="color:var(--cb)">${pc(1 - v)}</span></div>`;
-  return `<h2>${T('Models compared', 'Modelos comparados')}</h2><div class="card" style="padding:.8rem 1.1rem">${row('Elo', 'Elo', pe)}${row('WHR', 'WHR', p)}${row(T('Stats model', 'Modelo de estatísticas'), 'Stats', ps)}${row(T('Blend', 'Combinado'), 'Blend', bl)}<p class="mu sm">${T('★ = lowest blind-test log-loss', '★ = menor log-loss no teste cego')} (Elo ${m('Elo')}, WHR ${m('WHR')}, ${T('stats', 'estatísticas')} ${m('Stats')}, ${T('blend', 'combinado')} ${m('Blend')}). ${T('Details in the Lab tab.', 'Detalhes na aba Lab.')}</p></div>`;
+  return `<h2>${T('Models compared', 'Modelos comparados')}</h2><div class="card" style="padding:.8rem 1.1rem">${row('Elo', 'Elo', pe)}${row('WHR', 'WHR', p)}${row(T('Stats model', 'Modelo de estatísticas'), 'Stats', ps)}${row(T('Blend', 'Combinado'), 'Blend', bl)}<p class="mu sm">${T('★ = model pre-selected in the internal validation period', '★ = modelo pré-selecionado no período interno de validação')} (Elo ${m('Elo')}, WHR ${m('WHR')}, ${T('stats', 'estatísticas')} ${m('Stats')}, ${T('blend', 'combinado')} ${m('Blend')}). ${T('Details in the Lab tab.', 'Detalhes na aba Lab.')}</p></div>`;
 }

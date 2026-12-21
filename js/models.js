@@ -1,12 +1,50 @@
 /* js/models.js — Fase 2 (ES Modules). Modelos e computação pura: WHR, Elo, OPA, DLI, Monte Carlo, agregações e helpers compartilhados. */
-import { NRM, S, T, U, YR, esc, fmt, mid, num } from './state.js';
+import { CANONICAL_PARAMS, NRM, S, T, U, YR, esc, fmt, mid, num } from './state.js';
 import { featOf, fetchJson, hasStats } from './data.js';
 
-/* ---------- Rating engine: Whole-History Rating (Coulom, 2008) ---------- */
-export function dom(f) {
+export { CANONICAL_PARAMS };
+
+/* Parâmetros efetivos de um cálculo: sem argumento = canônico público.
+   Só Rankings passa explicitamente a cópia exploratória S.P. A chave é
+   estável (ordem fixa) e separa os namespaces de cache canônico/exploratório,
+   para slider nenhum contaminar — nem despejar — o cache público. */
+export const paramsKey = (P = CANONICAL_PARAMS) => [P.vol, P.fin, P.title, P.tw].join('/');
+export const isCanonicalParams = (P = CANONICAL_PARAMS) => paramsKey(P) === paramsKey(CANONICAL_PARAMS);
+const cacheNs = P => isCanonicalParams(P) ? 'canon' : 'expl';
+const dataStamp = () => `${S.fg.length}|${S.fg.at(-1)?.date || ''}`;
+function pruneCache() {
+  if (S.cache.size <= 24) return;
+  for (const k of [...S.cache.keys()]) {
+    if (S.cache.size <= 24) break;
+    if (!k.startsWith('canon|')) S.cache.delete(k);   /* canônico nunca é despejado pela exploração */
+  }
+}
+
+/* ---------- Rating engine: Whole-History Rating (Coulom, 2008) ----------
+   JS e Python (analytics.py: run_whr_py) devem ser o MESMO modelo:
+   - dominância: KO/TKO/SUB = 1; decisão dividida = 0,7; majoritária = 0,8;
+     qualquer outro desfecho pontuado (unânime, DQ, Other) = 0,9.
+     O slider exploratório fin escala o desconto (fin=1 = canônico/Python);
+     antes o JS tratava DQ como dividida (0,7), divergindo do Python.
+   - tempo: fração de ano y + (mês-1)/12 + dia/365,25, idêntica ao Python
+     (antes o JS usava epoch/365,25, com intervalos ligeiramente outros).
+   - volatilidade 80, título ×1,25, tau²=6,25, passo Newton limitado a ±2,
+     parada quando o maior passo < 0,002, teto de 40 iterações.
+   Diferenças restantes, intencionais: o JS também monta reinados/tags e o
+   histórico ponderado (hs/dhs, com tw) a partir do mesmo ajuste; o Python
+   exporta só nota atual/pico/SD para o analytics.json. */
+export const WHR_TOL = 0.002, WHR_MAX_ITER = 40;
+
+export function whrTime(dateStr) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(dateStr || ''));
+  if (!m) return 2020.0;   /* mesmo fallback do analytics.py */
+  return +m[1] + (+m[2] - 1) / 12 + +m[3] / 365.25;
+}
+
+export function dom(f, P = CANONICAL_PARAMS) {
   const m = f.method || '';
-  if (/^(ko|tko|sub)/i.test(m)) return 1;
-  return 1 - (/dq|split/i.test(m) ? .3 : /major/i.test(m) ? .2 : /decision/i.test(m) ? .1 : 0) * S.P.fin;
+  if (/^(ko|tko|sub)/i.test(m) || /ko\/tko/i.test(m)) return 1;
+  return 1 - (/split/i.test(m) ? .3 : /major/i.test(m) ? .2 : .1) * P.fin;
 }
 
 export const scope = (d = S.div) => S.fg.filter(f => f.res !== 'nc' && (d === 'ALL' || f.div === d)).sort((x, y) => x.date < y.date ? -1 : x.date > y.date ? 1 : (y.ord || 0) - (x.ord || 0));
@@ -22,7 +60,7 @@ export const TOURN_RE = /ultimate fighter|\btuf\b|road to ufc|tournament|ultimat
 
 export const isTitle = f => (!!f.title || /championship/i.test(f.tt || '')) && !TOURN_RE.test(f.tt || '') && !/\bbmf\b/i.test(f.tt || ''); /* BMF segue a categoria, mas não é cinturão divisional */
 
-export function whr(L, P) {
+export function whr(L, P = CANONICAL_PARAMS) {
   const w2 = (P.vol / U) ** 2, tau2 = 6.25;
   const N = new Map(), tag = new Map(), ch = new Map(), cnt = new Map(), rg = [], op = new Map();
   const divsInL = new Set(L.map(f => f.div));
@@ -73,7 +111,7 @@ export function whr(L, P) {
   for (const f of L) {
     const ia = mid(f.a.id), ib = mid(f.b.id);
     if (ia === ib) continue;
-    const t = Date.parse(f.date) / YR, w = f.res === 'draw' ? .5 : dom(f);
+    const t = whrTime(f.date), w = f.res === 'draw' ? .5 : dom(f, P);
     const sa = f.res === 'a' ? w : f.res === 'b' ? 1 - w : .5;
     const ti = isTitle(f), m = ti ? 1 + P.title : 1, ip = /interim/i.test(f.tt || '');
     const na = {t, r:0, gs:[], f:f.id, id:ia, dt:f.date, ti, ip, dv:f.div};
@@ -106,10 +144,12 @@ export function whr(L, P) {
     return mx;
   };
   const A = [...N.values()];
-  for (let it = 0; it < 40; it++) {
+  let iters = 0, maxStep = Infinity;
+  for (let it = 0; it < WHR_MAX_ITER; it++) {
     let mx = 0;
     for (const a of A) mx = Math.max(mx, solve(a));
-    if (mx < 2e-3) break;
+    iters = it + 1; maxStep = mx;
+    if (mx < WHR_TOL) break;
   }
   const rs = [];
   for (const a of A) for (const x of a) rs.push(x.r);
@@ -128,14 +168,17 @@ export function whr(L, P) {
     }
     return {id, n:a.length, w, l, d, last:a.at(-1).dt, cur:1500 + U * a.at(-1).r, pk:1500 + U * pk.r, pkd:pk.dt, hs:10 * v, dhs, pn:pk, ln:a.at(-1), ...(cnt.get(id) || {cq:0, df:0, iv:0})};
   });
-  return {rows, N, tag, rg, RM: new Map(rows.map(x => [x.id, x]))};
+  return {rows, N, tag, rg, RM: new Map(rows.map(x => [x.id, x])), iters, maxStep, params: P};
 }
 
-export function getE(d) {
-  const k = d + '|' + JSON.stringify(S.P);
+/* getE público = canônico. Rankings exploratório chama getE(d, S.P) e cai
+   em outro namespace de cache; probs/lab/sim/forecast chamam sem o 2º
+   argumento e herdam o canônico, imunes a slider/localStorage. */
+export function getE(d = 'ALL', P = CANONICAL_PARAMS) {
+  const k = `${cacheNs(P)}|${d}|${paramsKey(P)}|${dataStamp()}`;
   if (!S.cache.has(k)) {
-    if (S.cache.size > 20) S.cache.clear();
-    S.cache.set(k, whr(scope(d), S.P));
+    S.cache.set(k, whr(scope(d), P));
+    pruneCache();
   }
   return S.cache.get(k);
 }
@@ -218,15 +261,13 @@ export function divHs(x, dv) {
   return rawD * (0.55 + 0.45 * sh);
 }
 
-/* Curva fisiológica de envelhecimento (após 35/37 anos) e inatividade (>14/24 meses) */
-export function physDecay(id) {
-  const an = S.an?.fighters?.[id];
-  if (an && an.phys_pen != null) return {age: an.age, inactM: an.inact_m, pen: an.phys_pen};
-  const p = S.F.get(id), dv = divOf(id, true);
-  const last = an?.last || S.fg.filter(f => f.res !== 'nc' && (mid(f.a.id) === id || mid(f.b.id) === id)).map(f => f.date).sort().at(-1) || '';
-  const dobT = p?.DOB ? Date.parse(p.DOB) : NaN;
-  const age = !isNaN(dobT) ? (Date.now() - dobT) / YR : null;
-  const inactM = last ? Math.max(0, (Date.now() - Date.parse(last)) / (YR / 12)) : 0;
+/* Curva fisiológica PROVISÓRIA de envelhecimento (após 35/37 anos) e
+   inatividade (>14/24 meses). Os coeficientes são uma hipótese de trabalho,
+   ainda sem calibração própria fora da amostra — não recalibrar aqui sem
+   evidência (a calibração é frente separada). physPen é a fórmula pura,
+   compartilhada pela exibição atual e pelo backtest as-of (sem vazamento:
+   idade e tempo parado medidos na data da luta, não hoje). */
+export function physPen(age, inactM, dv) {
   const age0 = (dv === 'Light Heavyweight' || dv === 'Heavyweight') ? 37 : 35;
   let agePen = 0;
   if (age != null && age > age0) {
@@ -234,10 +275,26 @@ export function physDecay(id) {
     agePen = 8.5 * da + 1.85 * da * da;
   }
   let layPen = 0;
-  if (inactM > 14) {
-    layPen = inactM <= 24 ? 2.5 * (inactM - 14) : Math.min(220, 25 + 4.2 * (inactM - 24));
-  }
-  return {age: age != null ? +age.toFixed(1) : null, inactM: +inactM.toFixed(1), pen: +Math.min(550, agePen + layPen).toFixed(1)};
+  if (inactM > 14) layPen = inactM <= 24 ? 2.5 * (inactM - 14) : Math.min(220, 25 + 4.2 * (inactM - 24));
+  return +Math.min(550, agePen + layPen).toFixed(1);
+}
+
+export function physDecayAt(id, dateStr, {lastMs = 0, div = ''} = {}) {
+  const p = S.F.get(id), t = Date.parse(dateStr);
+  const dobT = p?.DOB ? Date.parse(p.DOB) : NaN;
+  const age = !isNaN(dobT) && !isNaN(t) ? (t - dobT) / YR : null;
+  const inactM = lastMs && !isNaN(t) ? Math.max(0, (t - lastMs) / (YR / 12)) : 0;
+  return {age: age != null ? +age.toFixed(1) : null, inactM: +inactM.toFixed(1), pen: physPen(age, inactM, div)};
+}
+
+export function physDecay(id) {
+  const an = S.an?.fighters?.[id];
+  /* Snapshot do analytics.py (idade/inatividade na data da base), quando
+     existe; sem ele, a mesma fórmula provisória calculada para hoje. */
+  if (an && an.phys_pen != null) return {age: an.age, inactM: an.inact_m, pen: an.phys_pen};
+  const dv = divOf(id, true);
+  const last = an?.last || S.fg.filter(f => f.res !== 'nc' && (mid(f.a.id) === id || mid(f.b.id) === id)).map(f => f.date).sort().at(-1) || '';
+  return physDecayAt(id, new Date().toISOString().slice(0, 10), {lastMs: last ? Date.parse(last) : 0, div: dv});
 }
 
 /* Peso oficial de competição (lbs) e Prior Físico de Massa Corporal entre categorias */
@@ -259,20 +316,24 @@ export function lbsOf(id) {
   return 170;
 }
 
-export function massDelta(ia, ib) {
-  const wA = lbsOf(ia), wB = lbsOf(ib), diffLbs = wA - wB;
+export function massFromLbs(wA, wB) {
+  const diffLbs = wA - wB;
   if (Math.abs(diffLbs) < 3) return {wA, wB, diffLbs: 0, diffKg: 0, pts: 0, mu: 0};
   const pts = 520 * Math.log(wA / wB) + 2.4 * diffLbs;
   return {wA, wB, diffLbs: Math.round(diffLbs), diffKg: +(diffLbs * 0.453592).toFixed(1), pts: Math.round(pts), mu: pts / U};
 }
 
-export function holdoutAll(P) {
-  const k = 'ho|' + JSON.stringify(P);
-  if (!S.cache.has(k)) S.cache.set(k, holdout(scope('ALL'), P));
+export function massDelta(ia, ib) {
+  return massFromLbs(lbsOf(ia), lbsOf(ib));
+}
+
+export function holdoutAll(P = CANONICAL_PARAMS) {
+  const k = `${cacheNs(P)}|ho|${paramsKey(P)}|${dataStamp()}`;
+  if (!S.cache.has(k)) { S.cache.set(k, holdout(scope('ALL'), P)); pruneCache(); }
   return S.cache.get(k);
 }
 
-export function holdout(L, P) {
+export function holdout(L, P = CANONICAL_PARAMS) {
   if (!L.length) return null;
   const cut = new Date(Date.parse(L.at(-1).date) - 2 * YR).toISOString().slice(0, 10);
   const cur = new Map(whr(L.filter(f => f.date < cut), P).rows.map(x => [x.id, x]));
@@ -422,7 +483,7 @@ export function feat(X, id, date) {
 }
 
 export function pre() {
-  if (S.pf) return S.pf;
+  if (S.pf && S.pf.stamp === dataStamp()) return S.pf;
   const st = new Map(), rows = [];
   const g = id => st.get(id) || (st.set(id, {elo:1500, n:0, last:0, rec:[], min:0, sl:0, al:0, td:0}), st.get(id));
   const L = S.fg.filter(f => f.res !== 'nc').slice().sort((x, y) => x.date < y.date ? -1 : x.date > y.date ? 1 : (y.ord || 0) - (x.ord || 0));
@@ -432,7 +493,10 @@ export function pre() {
     const A = g(ia), B = g(ib), fa = feat(A, ia, f.date), fb = feat(B, ib, f.date);
     if (f.res !== 'draw') {
       const fl = hash(f.id), X = fl ? B : A, Y = fl ? A : B, u = fl ? fb : fa, v = fl ? fa : fb;
-      rows.push({x: u.map((a, i) => a == null || v[i] == null ? 0 : a - v[i]), y: (f.res === 'a') !== (fl === 1) ? 1 : 0, date:f.date, nx:X.n, ny:Y.n, ix: fl ? ib : ia, iy: fl ? ia : ib, fid:f.id});
+      /* div/lx/ly/dvx/dvy são o contexto PRÉ-luta (antes de atualizar o
+         estado): permitem montar no backtest a mesma probabilidade exibida
+         (physDecay as-of + massa) sem usar divisão/roster do futuro. */
+      rows.push({x: u.map((a, i) => a == null || v[i] == null ? 0 : a - v[i]), y: (f.res === 'a') !== (fl === 1) ? 1 : 0, date:f.date, nx:X.n, ny:Y.n, ix: fl ? ib : ia, iy: fl ? ia : ib, fid:f.id, div:f.div, lx:X.last || 0, ly:Y.last || 0, dvx:X.div || '', dvy:Y.div || ''});
     }
     const s = f.res === 'draw' ? .5 : f.res === 'a' ? 1 : 0, e = 1 / (1 + 10 ** ((B.elo - A.elo) / 400)), m = mins(f), t = Date.parse(f.date);
     A.elo += 28 * (s - e); B.elo -= 28 * (s - e);
@@ -447,7 +511,7 @@ export function pre() {
       }
     }
   }
-  return S.pf = {rows, st};
+  return S.pf = {rows, st, stamp: dataStamp()};
 }
 
 export function inv(M) {
@@ -509,35 +573,127 @@ export const evl = (ps, ys) => {
   return {acc: ok / ps.length, ll: ll / ps.length, br: br / ps.length};
 };
 
+/* Montagem EXATA da probabilidade exibida (probs/pbest), num lugar só:
+   o backtest do Lab chama esta mesma função, então ele avalia o que a tela
+   mostra — physDecay, massa, incerteza WHR e encolhimento de provisório
+   incluídos — e não uma versão simplificada dos modelos crus.
+   a/b: {mu, v} na escala logística do WHR já com a penalidade física
+   descontada de mu (ver rt()); pdA/pdB: physDecay de cada um; md: massa. */
+export function combineProbs({a, b, pdA, pdB, md, x, mE, mF, prov = false}) {
+  const s2 = a.v + b.v;
+  // Elo puro (mE) não tem feature de idade/inatividade: recebe pd completo + md em escala /400.
+  const xE = [...x];
+  xE[0] += ((pdB.pen - pdA.pen) * 0.85 + md.pts) / 400;
+  // Stats (mF) JÁ inclui idade (x[2]) e tempo parado (x[6]), que cobrem ~110 pts iniciais;
+  // aplicamos só o excesso não-linear (veteranos 42+ / aposentadoria >24m) sem duplicar idade nem md.
+  const xS = [...x];
+  xS[0] += (Math.max(0, pdB.pen - 110) - Math.max(0, pdA.pen - 110)) * 0.65 / 400;
+  const ps0 = Math.min(1 - 1e-6, Math.max(1e-6, predLR(mF, {x: xS})));
+  const pW = sg((a.mu - b.mu + md.mu) / Math.sqrt(1 + Math.PI * s2 / 8));
+  const pS = sg((Math.log(ps0 / (1 - ps0)) + md.mu) / (prov ? 1.18 : 1));
+  const pE = predLR(mE, {x: xE});
+  return {pE, pW, pS, pB: (pW + pS) / 2};
+}
+
+/* Pesos PRÉ-DEFINIDOS das combinações comparadas no Lab. Não são otimizados
+   no período avaliado: mudar qualquer um exige revalidar num período novo,
+   senão a comparação vira seleção no próprio teste. */
+export const BLEND_WEIGHTS = Object.freeze({stats: 0.6, whr: 0.4});
+
+/* Backtest walk-forward da probabilidade montada num período [startMs, endMs):
+   - Elo/Stats (mE/mF) treinados só com lutas anteriores ao período;
+   - WHR reajustado em snapshots semestrais a partir do início do período,
+     usando só lutas anteriores a cada snapshot (como no Lab original);
+   - physDecay as-of na data da luta (idade/tempo parado de então) e massa
+     pela divisão pré-luta — nunca roster/idade/inatividade de hoje;
+   - população: lutadores estabelecidos (3+ lutas prévias cada e presentes
+     no snapshot WHR). Estreantes/provisórios ficam fora porque o prior de
+     estreia exibido usa snapshot atual (cards/record), que vazaria o futuro
+     numa avaliação histórica; a limitação é declarada na UI.
+   Devolve as probabilidades montadas por luta, na orientação de pre(). */
+export function mountedBacktest(rows, sc, startMs, endMs, mE, mF) {
+  const est = r => r.nx >= 3 && r.ny >= 3;
+  const Wk = [], out = [];
+  let nonstd = 0;
+  for (const r of rows) {
+    const t = Date.parse(r.date);
+    if (t < startMs || t >= endMs || !est(r)) continue;
+    const k = Math.min(3, Math.floor((t - startMs) / (.5 * YR)));
+    if (!Wk[k]) {
+      const snap = new Date(startMs + k * .5 * YR).toISOString().slice(0, 10);
+      Wk[k] = whr(sc.filter(f => f.date < snap), CANONICAL_PARAMS).RM;
+    }
+    const A = Wk[k].get(r.ix), B = Wk[k].get(r.iy);
+    if (!A || !B || A.n < 3 || B.n < 3) continue;
+    const pdA = physDecayAt(r.ix, r.date, {lastMs: r.lx, div: r.dvx});
+    const pdB = physDecayAt(r.iy, r.date, {lastMs: r.ly, div: r.dvy});
+    const sameDiv = r.div && !NONSTD.has(r.div);
+    if (!sameDiv) nonstd++;
+    const md = sameDiv
+      ? {wA: DIV_LBS[r.div] || 170, wB: DIV_LBS[r.div] || 170, diffLbs: 0, diffKg: 0, pts: 0, mu: 0}
+      : massFromLbs(DIV_LBS[r.dvx] || 170, DIV_LBS[r.dvy] || 170);
+    const rtAt = (row, pd) => ({
+      mu: row.ln.r - pd.pen / U,
+      v: row.ln.vr + (CANONICAL_PARAMS.vol / U) ** 2 * Math.max(0, (t - Date.parse(row.ln.dt)) / YR)
+    });
+    out.push({y: r.y, date: r.date, ...combineProbs({a: rtAt(A, pdA), b: rtAt(B, pdB), pdA, pdB, md, x: r.x, mE, mF, prov: false})});
+  }
+  return {rows: out, nonstd};
+}
+
+const logit = p => Math.log(Math.min(1 - 1e-6, Math.max(1e-6, p)) / (1 - Math.min(1 - 1e-6, Math.max(1e-6, p))));
+
+export function mountedMetrics(bt, selected) {
+  const ys = bt.rows.map(r => r.y);
+  const pick = {Elo: r => r.pE, WHR: r => r.pW, Stats: r => r.pS, Blend: r => r.pB};
+  const defs = [
+    ['Coin flip', () => .5],
+    ['Elo', pick.Elo], ['WHR', pick.WHR], ['Stats', pick.Stats], ['Blend', pick.Blend],
+    ['Weighted', r => BLEND_WEIGHTS.stats * r.pS + BLEND_WEIGHTS.whr * r.pW],
+    ['LogitBlend', r => sg((logit(r.pS) + logit(r.pW)) / 2)],
+    ...(selected && pick[selected] ? [['Best', pick[selected]]] : [])
+  ];
+  return defs.map(([n, fn]) => { const p = bt.rows.map(fn); return {n, p, ...evl(p, ys)}; });
+}
+
+/* Lab canônico (imune a S.P/localStorage).
+   Desenho temporal em dois níveis, sem seleção no próprio teste:
+   - período interno [corte-4a, corte-2a): modelos treinados antes dele;
+     é SÓ aqui que se escolhe o modelo "best" exibido (★/pbest);
+   - período externo [corte-2a, hoje): modelos retreinados com tudo antes
+     dele (como os exibidos) e avaliados uma única vez, inclusive o pbest
+     já selecionado no interno e as combinações de peso pré-definido.
+   O vencedor do período externo é apenas descritivo: trocar a seleção por
+   ele contaminaria a avaliação. Coeficientes manuais da montagem
+   (physDecay provisório, 0,85/0,65/110, massa) NÃO foram calibrados neste
+   desenho — são hipótese anterior, declarada na UI. */
 export function lab() {
-  const key = JSON.stringify(S.P) + S.fg.length;
+  const key = `canon|lab|${paramsKey()}|${dataStamp()}`;
   if (S.lab && S.lab.key === key) return S.lab;
   const {rows} = pre();
   if (!rows.length) return S.lab = {key, none:true};
-  const c0 = Date.parse(rows.at(-1).date) - 2 * YR, cut = new Date(c0).toISOString().slice(0, 10);
+  const lastMs = Date.parse(rows.at(-1).date);
+  const c0 = lastMs - 2 * YR, cut = new Date(c0).toISOString().slice(0, 10);
+  const cIn = c0 - 2 * YR, cutIn = new Date(cIn).toISOString().slice(0, 10);
   const est = r => r.nx >= 3 && r.ny >= 3;
-  const tr = rows.filter(r => r.date < cut && est(r)), te0 = rows.filter(r => r.date >= cut && est(r));
-  if (tr.length < 200 || te0.length < 30) return S.lab = {key, none:true};
-  const mE = fitLR(tr, [0]), mF = fitLR(tr, FN.map((_, i) => i)), sc = scope('ALL'), Wk = [], te = [];
-  for (const r of te0) {
-    const k = Math.min(3, Math.floor((Date.parse(r.date) - c0) / (.5 * YR)));
-    if (!Wk[k]) Wk[k] = new Map(whr(sc.filter(f => f.date < new Date(c0 + k * .5 * YR).toISOString().slice(0, 10)), S.P).rows.map(x => [x.id, x]));
-    const a = Wk[k].get(r.ix), b = Wk[k].get(r.iy);
-    if (a && b && a.n >= 3 && b.n >= 3) te.push({...r, pw: sg((a.cur - b.cur) / U)});
-  }
-  if (te.length < 30) return S.lab = {key, none:true};
-  const ys = te.map(r => r.y), ps = te.map(r => predLR(mF, r));
-  const MS = [
-    ['Coin flip', te.map(() => .5)],
-    ['Elo', te.map(r => predLR(mE, r))],
-    ['WHR', te.map(r => r.pw)],
-    ['Stats', ps],
-    ['Blend', te.map((r, i) => (r.pw + ps[i]) / 2)]
-  ].map(([n, p]) => ({n, p, ...evl(p, ys)}));
-  const best = MS.slice(1).sort((a, b) => a.ll - b.ll)[0];
+  const tr = rows.filter(r => r.date < cut && est(r));
+  const trIn = rows.filter(r => r.date < cutIn && est(r));
+  if (tr.length < 200 || trIn.length < 200) return S.lab = {key, none:true};
+  const sc = scope('ALL');
+  const mE = fitLR(tr, [0]), mF = fitLR(tr, FN.map((_, i) => i));
+  const mEIn = fitLR(trIn, [0]), mFIn = fitLR(trIn, FN.map((_, i) => i));
+  const btIn = mountedBacktest(rows, sc, cIn, c0, mEIn, mFIn);
+  const bt = mountedBacktest(rows, sc, c0, lastMs + 864e5, mE, mF);
+  if (bt.rows.length < 30 || btIn.rows.length < 30) return S.lab = {key, none:true};
+  const inner = mountedMetrics(btIn, null).filter(m => ['Elo', 'WHR', 'Stats', 'Blend'].includes(m.n));
+  const best = inner.slice().sort((a, b) => a.ll - b.ll)[0].n;
+  const MS = mountedMetrics(bt, best);
+  const outerBest = MS.filter(m => ['Elo', 'WHR', 'Stats', 'Blend'].includes(m.n)).slice().sort((a, b) => a.ll - b.ll)[0].n;
+  const bestRow = MS.find(m => m.n === 'Best');
   const bins = Array.from({length:10}, () => ({s:0, y:0, n:0}));
-  best.p.forEach((p, i) => { const b = Math.min(9, Math.floor(p * 10)); bins[b].s += p; bins[b].y += ys[i]; bins[b].n++; });
-  return S.lab = {key, cut, M:MS, best:best.n, bins, mF, mE, n:te.length, ntr:tr.length};
+  bestRow.p.forEach((p, i) => { const b = Math.min(9, Math.floor(p * 10)); bins[b].s += p; bins[b].y += bt.rows[i].y; bins[b].n++; });
+  return S.lab = {key, cut, cutIn, M:MS, inner, best, outerBest, bins, mF, mE,
+    n: bt.rows.length, ntr: tr.length, nIn: btIn.rows.length, ntrIn: trIn.length, nonstd: bt.nonstd};
 }
 
 /* ---------- Extras ---------- */
@@ -574,19 +730,12 @@ export function probs(ia, ib, boutDiv) {
   const md = sameDiv ? {wA: DIV_LBS[boutDiv] || lbsOf(ia), wB: DIV_LBS[boutDiv] || lbsOf(ib), diffLbs: 0, diffKg: 0, pts: 0, mu: 0} : massDelta(ia, ib);
   const pdA = physDecay(ia), pdB = physDecay(ib);
   const t = new Date().toISOString().slice(0, 10), fa = feat(A, ia, t), fb = feat(B, ib, t);
-  const x = fa.map((v, i) => v == null || fb[i] == null ? 0 : v - fb[i]), s2 = a.v + b.v;
-  // Elo puro (mE) não tem feature de idade/inatividade: recebe pd completo + md em escala /400.
-  const xE = [...x];
-  xE[0] += ((pdB.pen - pdA.pen) * 0.85 + md.pts) / 400;
-  // Stats (mF) JÁ inclui idade (x[2]) e tempo parado (x[6]), que cobrem ~110 pts iniciais;
-  // aplicamos só o excesso não-linear (veteranos 42+ / aposentadoria >24m) sem duplicar idade nem md.
-  const xS = [...x];
-  xS[0] += (Math.max(0, pdB.pen - 110) - Math.max(0, pdA.pen - 110)) * 0.65 / 400;
-  const ps0 = Math.min(1 - 1e-6, Math.max(1e-6, predLR(R.mF, {x: xS})));
-  const pW = sg((a.mu - b.mu + md.mu) / Math.sqrt(1 + Math.PI * s2 / 8));
-  const pS = sg((Math.log(ps0 / (1 - ps0)) + md.mu) / (prov ? 1.18 : 1));
-  const pE = predLR(R.mE, {x: xE});
-  return {pE, pW, pS, pB: (pW + pS) / 2, best: prov ? 'Blend' : R.best, prov};
+  const x = fa.map((v, i) => v == null || fb[i] == null ? 0 : v - fb[i]);
+  /* Mesma montagem avaliada no backtest do Lab (combineProbs); a seleção
+     R.best vem do período interno, não do período avaliado. Provisório
+     (estreante/sem nota) usa Blend por regra fixa, fora da população do
+     backtest — limitação declarada no Lab. */
+  return {...combineProbs({a, b, pdA, pdB, md, x, mE: R.mE, mF: R.mF, prov}), best: prov ? 'Blend' : R.best, prov};
 }
 
 export const pbest = o => ({Elo:o.pE, WHR:o.pW, Stats:o.pS, Blend:o.pB})[o.best];
@@ -652,9 +801,9 @@ export function rdsScoreHtml() {
   return `<h3 style="margin:.9rem 0 .3rem">${T('Your round-by-round scorecards', 'Seus scorecards round a round')}</h3>${lines}${tot ? `<p class="mu sm">${T('Overall agreement with the stats model', 'Concordância geral com o modelo de estatísticas')}: ${agree}/${tot} ${T('rounds', 'rounds')} (${pc(agree / tot)}).</p>` : ''}`;
 }
 
-export function p4p(hist) {
-  const P = S.P, cut = P.act ? new Date(Date.now() - P.act * YR).toISOString().slice(0, 10) : '', pools = new Map(), out = [];
-  for (const x of getE('ALL').rows) {
+export function p4p(hist, P = CANONICAL_PARAMS) {
+  const cut = P.act ? new Date(Date.now() - P.act * YR).toISOString().slice(0, 10) : '', pools = new Map(), out = [];
+  for (const x of getE('ALL', P).rows) {
     if (x.n < P.min || (!hist && cut && x.last < cut)) continue;
     const d = divOf(x.id, hist);              /* atual: onde luta hoje; histórico: onde fez a carreira */
     if (!STD.includes(d) || !isDivElig(x.id, d, hist, x.n)) continue;
@@ -1009,11 +1158,15 @@ export function linealData() {
 }
 
 /* ---------- Fight simulator ---------- */
-export function rt(id, E, mode) {
+export function rt(id, E, mode, P = CANONICAL_PARAMS) {
   const x = E.RM.get(id); if (!x) return null;
   if (mode === 'peak') return {mu: x.pn.r, v: x.pn.vr, x, pd: {age: null, inactM: 0, pen: 0}};
   const pd = physDecay(id);
-  return {mu: x.ln.r - pd.pen / U, v: x.ln.vr + (S.P.vol / U) ** 2 * Math.max(0, Date.now() / YR - x.ln.t), x, pd};
+  /* Incerteza cresce com o tempo desde a última luta (volatilidade do
+     passeio aleatório). ln.t é fração de ano no padrão do analytics.py,
+     então o decorrido é medido pelas datas, não por epoch. */
+  const elapsedY = x.ln.dt ? Math.max(0, (Date.now() - Date.parse(x.ln.dt)) / YR) : 0;
+  return {mu: x.ln.r - pd.pen / U, v: x.ln.vr + (P.vol / U) ** 2 * elapsedY, x, pd};
 }
 
 export const sg = z => 1 / (1 + Math.exp(-z)), pc = x => (x * 100).toFixed(1) + '%', f1 = x => x.toFixed(2);

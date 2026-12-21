@@ -1,13 +1,13 @@
 /* js/views/home.js — Fase 2 (ES Modules). Tela Início. */
 import { $, M, S, T, YR, av, esc, fmt, mid } from '../state.js';
-import { getE, p4p, pc, probs } from '../models.js';
+import { CANONICAL_PARAMS, getE, p4p, pc, probs } from '../models.js';
 import { paintValterColumn } from '../valter.js';
 
 /* ---------- Views ---------- */
 export const ACTIVE_DIVS = ['Heavyweight', 'Light Heavyweight', 'Middleweight', 'Welterweight', 'Lightweight', 'Featherweight', 'Bantamweight', 'Flyweight', "Women's Bantamweight", "Women's Flyweight", "Women's Strawweight"];
 
 export function vHome() {
-  const E = getE('ALL'), now = Date.now(), cut = new Date(now - S.P.act * YR).toISOString().slice(0, 10);
+  const E = getE('ALL'), now = Date.now(), cut = new Date(now - CANONICAL_PARAMS.act * YR).toISOString().slice(0, 10);
   const champs = ACTIVE_DIVS.map(dv => {
     const r = E.rg.filter(x => !x.end && x.div === dv && now - Date.parse(x.last) < 3 * YR).sort((a, b) => b.start < a.start ? -1 : 1)[0];
     return {dv, r, f: r ? S.F.get(r.id) : null};

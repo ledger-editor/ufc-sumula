@@ -1,14 +1,18 @@
-/* js/views/forecast.js — Prognóstico de campeões em 31/12 (v2.1).
+/* js/views/forecast.js — Prognóstico de campeões em 31/12 (v2.2).
    Estimando: detentor do cinturão undisputed/linear em 31/12, com estado
    Vago explícito. Monte Carlo no cliente, semente determinística por
-   base/ano/divisão. Elegibilidade dura por roster ativo + roster_div;
+   base/ano/divisão + hash de upcoming (S.up) e overrides (S.ov) + data
+   de referência. Elegibilidade dura por roster ativo + roster_div;
    campeão oficial é exceção auditável. Probabilidade de luta sempre
    Blend, sem encolhimento fixo; matchmaking por softmax ortogonal;
-   cadência por processo de renovação Gamma condicionado ao tempo desde
-   a última disputa undisputed. Parâmetros ainda provisórios até o
-   backtest walk-forward descrito em docs/forecast-v2.1-backtest.md. */
+   WHR do pool é o efetivo (whr_eff, nunca analytics.whr bruto);
+   cadência por processo de renovação Gamma com shrinkage da divisão
+   para o pooled, condicionado ao tempo desde a última disputa
+   undisputed. Parâmetros ainda provisórios até o backtest
+   walk-forward descrito em docs/forecast-v2.1-backtest.md (protocolo;
+   ajustes v2.2 documentados na metodologia). */
 import { $, M, S, T, av, esc, fmt, mid, photoOf } from '../state.js';
-import { getE, isTitle, probs } from '../models.js';
+import { getE, isTitle, physDecay, probs } from '../models.js';
 import { XEXP } from '../export.js';
 
 export const FORECAST_DIVS = [
@@ -26,21 +30,30 @@ export const FORECAST_DIVS = [
 ];
 
 export const FORECAST_PARAMS = Object.freeze({
-  version: '2.1',
+  version: '2.2',
   nSim: 10000,
   temperature: 1.08,
-  gamma: 1 / 800, // eta ~ N(0, whr_sd^2); sd efetivo típico 0,20-0,25
+  gamma: 1 / 800, // forma latente eta (logit) ~ N(0, formSd^2), formSd=clamp(gamma*whr_sd, .18, .45)
   betaRank: 1.55,
   betaWhr: 0.55,
   betaMomentum: 0.85,
   betaEliminator: 1.75,
-  epsilonSd: 0.35,
+  epsilonSd: 0.25,
+  softmaxScale: 1.25,
   rematchPenalty: 0.6,
   availabilityDays: 90,
   vacancyBaseAnnual: 0.045,
   vacancyCap: 0.40,
   injuryDelayMonths: 4,
-  displayCutPct: 4,
+  displayCutPct: 2,
+  vacancyAgeCoef: 0.035,
+  vacancyInjuryBonus: 0.08,
+  forcedVacancyMonths: 14,
+  rankOneInactivityFloor: Math.log(0.85),
+  cadencePooledMeanMonths: 7.83,
+  cadencePooledShape: 4.12,
+  cadencePriorIntervals: 8,
+  maxVacanciesPerSeason: 3,
 });
 
 const DAY = 864e5;
@@ -69,11 +82,176 @@ export function ageLimitForKg(kg) {
 export const ageExcess = (age, kg) => Math.max(0, (Number.isFinite(age) ? age : 0) - ageLimitForKg(kg));
 export const rankScore = rank => (rank >= 1 && rank <= 10 ? 1 / Math.log(rank + 1.5) : 0.25);
 
-/* Probabilidade de luta v2.1: Blend sempre, temperatura T e forma
-   latente única da temporada. Sem encolhimento 0,82 e sem pbest(). */
+/* v2.2: bônus de inatividade preservado da v2.1. A fórmula anual é
+   min(0,40; 0,045 + 0,035*Δidade + 0,08[lesão] + bônus_inatividade).
+   Não há termos extras escondidos para cirurgia/divisão/auditoria:
+   lesão é o sinal binário da base e o teto é aplicado na taxa anual. */
+export function vacancyInactivityBonus(months) {
+  if (months > 18) return 0.13;
+  if (months > 12) return 0.07;
+  if (months > 9) return 0.03;
+  return 0;
+}
+export function vacancyAnnualFor({ ageExcess: deltaAge = 0, injury = false, inactiveMonths = 0 } = {}) {
+  return Math.min(FORECAST_PARAMS.vacancyCap,
+    FORECAST_PARAMS.vacancyBaseAnnual +
+    FORECAST_PARAMS.vacancyAgeCoef * Math.max(0, deltaAge || 0) +
+    (injury ? FORECAST_PARAMS.vacancyInjuryBonus : 0) +
+    vacancyInactivityBonus(inactiveMonths || 0));
+}
+
+/* Forma latente da temporada, já em escala de logit: eta_i ~ N(0,
+   formSd_i^2) com formSd_i = clamp(gamma * whr_sd_i, 0,18, 0,45).
+   gamma só define esse desvio; fightProbFromBlend soma etaA-etaB sem
+   multiplicar por gamma de novo (definições alinhadas na v2.2). */
+export function formSdFor(whrSd) {
+  return clamp(FORECAST_PARAMS.gamma * (Number.isFinite(whrSd) ? whrSd : 220), 0.18, 0.45);
+}
+
+/* Shrinkage da cadência Gamma divisão -> pooled (média 7,83m, shape
+   k=4,12). Peso da divisão w = n/(n+8), com n = nº de intervalos
+   undisputed da divisão em 10 anos e 8 intervalos pseudo-observações
+   do prior pooled. Média: w*média_div + (1-w)*7,83. Shape em escala
+   log (média geométrica ponderada): exp(w*ln k_div + (1-w)*ln 4,12),
+   sem o teto antigo de shape=5 que várias divisões batiam; restam só
+   guardas numéricas largas (média em [4,14], shape em [1,3; 12]). */
+export function shrinkCadence({ mean = null, shape = null, n = 0 } = {}) {
+  const pooledMean = FORECAST_PARAMS.cadencePooledMeanMonths;
+  const pooledShape = FORECAST_PARAMS.cadencePooledShape;
+  const count = Math.max(0, n || 0);
+  const weight = count / (count + FORECAST_PARAMS.cadencePriorIntervals);
+  const meanMonths = Number.isFinite(mean)
+    ? clamp(weight * mean + (1 - weight) * pooledMean, 4, 14) : pooledMean;
+  const shapeOut = Number.isFinite(shape) && shape > 0
+    ? clamp(Math.exp(weight * Math.log(shape) + (1 - weight) * Math.log(pooledShape)), 1.3, 12)
+    : pooledShape;
+  return { meanMonths, shape: shapeOut, weight, pooledMean, pooledShape,
+    priorIntervals: FORECAST_PARAMS.cadencePriorIntervals };
+}
+
+/* Vacância como hazard reaplicável por posse: a taxa anual da fórmula
+   v2.2 vira hazard mensal lambda=-ln(1-a)/12, com a recalculado quando
+   a inatividade do detentor cruza 9/12/18 meses durante a posse (idade
+   e lesão são do detentor atual; inatividade é o tempo desde a última
+   luta/defesa dele). Vale para o campeão inicial e para qualquer novo
+   campeão coroado na temporada: cada posse sorteia seu próprio tempo
+   de vacância, sem reusar o sorteio do detentor anterior. */
+export function vacancySegments({ ageExcess: deltaAge = 0, injury = false,
+  inactiveMonths = 0, months = 0 } = {}) {
+  const segments = [];
+  let elapsed = 0, inactive = Math.max(0, inactiveMonths || 0);
+  const total = Math.max(0, months || 0);
+  while (elapsed < total - 1e-12) {
+    const threshold = [9, 12, 18].find(t => inactive <= t);
+    if (threshold != null && threshold - inactive <= 1e-9) {
+      inactive = threshold + 1e-9;
+      continue;
+    }
+    const segMonths = threshold == null
+      ? total - elapsed
+      : Math.min(total - elapsed, threshold - inactive);
+    const annual = vacancyAnnualFor({ ageExcess: deltaAge, injury, inactiveMonths: inactive });
+    segments.push({ months: segMonths, annual,
+      lambdaMonthly: -Math.log(1 - clamp(annual, 0.0001, 0.85)) / 12 });
+    elapsed += segMonths;
+    inactive += segMonths;
+  }
+  return segments;
+}
+export function vacancyProbOverMonths(opts = {}) {
+  const hazard = vacancySegments(opts)
+    .reduce((sum, seg) => sum + seg.lambdaMonthly * seg.months, 0);
+  return 1 - Math.exp(-hazard);
+}
+export function drawVacancyTime(rng, { ageExcess: deltaAge = 0, injury = false,
+  inactiveMonths = 0, startTime = 0, endTime = 0 } = {}) {
+  const months = (endTime - startTime) / MONTH_MS;
+  if (!(months > 0)) return Infinity;
+  let hazardLeft = -Math.log(1 - clamp(rng(), 0, 0.999999));
+  let elapsed = 0;
+  for (const seg of vacancySegments({ ageExcess: deltaAge, injury, inactiveMonths, months })) {
+    const segHazard = seg.lambdaMonthly * seg.months;
+    if (hazardLeft <= segHazard) {
+      elapsed += hazardLeft / seg.lambdaMonthly;
+      return startTime + Math.max(DAY, elapsed * MONTH_MS);
+    }
+    hazardLeft -= segHazard;
+    elapsed += seg.months;
+  }
+  return Infinity;
+}
+
+/* Expiração do bônus de eliminatória (+1,75): quem disputa cinturão
+   (defesa, vaga, anunciada ou marcada undisputed) ou perde qualquer
+   luta na temporada perde o bônus; ele não atravessa a disputa nem a
+   derrota. Ganhar eliminatória é o único caminho de (re)obter. */
+export function expireEliminatorBonus(set, ...ids) {
+  for (const id of ids) if (id) set.delete(id);
+  return set;
+}
+
+/* WHR efetivo do pool: analytics.whr_eff é a fonte primária (já é
+   whr - phys_pen na geração do analytics). Fallback: WHR JS convergido
+   (getE('ALL').RM.cur) menos physDecay(id).pen; último fallback:
+   analytics.whr - phys_pen reconstrói o efetivo. analytics.whr bruto,
+   sem desconto físico, nunca entra: sem desconto disponível, o WHR é
+   null (extra fora, zWHR=0) em vez de inflar quem está velho/parado. */
+export function resolveEffectiveWhr({ whrEff = null, jsWhr = null,
+  physPen = null, rawWhr = null } = {}) {
+  if (Number.isFinite(whrEff)) return { value: whrEff, source: 'analytics.whr_eff' };
+  if (Number.isFinite(jsWhr) && Number.isFinite(physPen)) {
+    return { value: jsWhr - physPen, source: 'js-whr-physDecay' };
+  }
+  if (Number.isFinite(rawWhr) && Number.isFinite(physPen)) {
+    return { value: rawWhr - physPen, source: 'analytics.whr-phys_pen' };
+  }
+  return { value: null, source: null };
+}
+
+/* Penalidade de inatividade no logit do matchmaking. Começa após 9 meses
+   sem lutar na data simulada e satura em -0,75. Para o #1 oficial, o
+   piso é ln(0,85): no máximo -15% multiplicativo no peso softmax,
+   mesmo voltando de lesão/pausa longa. */
+export function inactivityPenalty(rank, inactiveMonths) {
+  const months = Number.isFinite(inactiveMonths) ? inactiveMonths : 0;
+  if (months <= 9) return 0;
+  const raw = Math.max(-0.75, -0.06 * (months - 9));
+  return rank === 1 ? Math.max(FORECAST_PARAMS.rankOneInactivityFloor, raw) : raw;
+}
+
+export function forcedVacancyTime(lastDefenseTime, nowTime) {
+  if (!lastDefenseTime) return Infinity;
+  return Math.max(nowTime, lastDefenseTime + FORECAST_PARAMS.forcedVacancyMonths * MONTH_MS);
+}
+
+/* Header curto do canto superior direito dos PNGs sociais: máx. 20
+   caracteres, sem truncar no meio da palavra. */
+export function forecastShortHeader(scheduled = []) {
+  const priority = f => f.announced || f.kind === 'title' ? 0 : f.kind === 'eliminator' ? 1 : 2;
+  const f = [...(scheduled || [])].sort((a, b) =>
+    priority(a) - priority(b) || String(a.date || '9999').localeCompare(String(b.date || '9999')))[0];
+  if (!f) return T('No booked bout', 'Sem disputa');
+  const date = f.date ? `${f.date.slice(8, 10)}/${f.date.slice(5, 7)}` : '';
+  const extra = ''; // contagem fica no corpo; header prioriza tipo+data legível
+  let head;
+  if (f.announced) head = T('Announced bout', 'Disputa anunciada');
+  else if (f.kind === 'title') head = T(`Title ${date}`, `Disputa ${date}`);
+  else if (f.kind === 'eliminator') head = T(`Eliminator ${date}`, `Eliminatória ${date}`);
+  else head = T(`Contender ${date}`, `Contender ${date}`);
+  if ((head + extra).length <= 20) return head + extra;
+  const compact = f.announced ? T('Announced', 'Anunciada')
+    : f.kind === 'title' ? T(`Title ${date}`, `Disputa ${date}`)
+    : f.kind === 'eliminator' ? T(`Elim. ${date}`, `Elim. ${date}`)
+    : T(`Contender ${date}`, `Contender ${date}`);
+  return (compact + extra).slice(0, 20);
+}
+
+/* Probabilidade de luta: Blend sempre, temperatura T e forma latente
+   única da temporada. eta já está em escala de logit (sd=formSd, ver
+   formSdFor), então entra direto: logit(p)=logit(pBlend)/T+etaA-etaB.
+   Sem encolhimento 0,82 e sem pbest(). */
 export function fightProbFromBlend(pBlend, etaA = 0, etaB = 0) {
-  return sigmoid(logit(pBlend) / FORECAST_PARAMS.temperature +
-    FORECAST_PARAMS.gamma * (etaA - etaB));
+  return sigmoid(logit(pBlend) / FORECAST_PARAMS.temperature + (etaA - etaB));
 }
 
 function hashSeed(text) {
@@ -83,6 +261,28 @@ function hashSeed(text) {
     h = Math.imul(h, 16777619);
   }
   return h >>> 0;
+}
+/* Hash estável de upcoming/overrides para a semente: stringify com
+   chaves ordenadas (ordem de inserção não muda a semente; conteúdo
+   muda). S.up é a representação carregada de upcoming.json (events) e
+   S.ov a de overrides.json, já com merges/div/exclude aplicados no
+   boot (js/main.js) — são os equivalentes em memória dos arquivos. */
+export function stableStringify(value) {
+  if (value == null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map(k => `${JSON.stringify(k)}:${stableStringify(value[k])}`).join(',')}}`;
+}
+export const stableHashHex = value =>
+  hashSeed(stableStringify(value)).toString(16).padStart(8, '0');
+export const referenceDateKey = (now = new Date()) =>
+  `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+export function forecastSeedText({ baseStamp = '', targetYear, divKey, poolIds = [],
+  upcoming = [], overrides = {}, referenceDate = new Date() } = {}) {
+  return `${baseStamp}|v2.2|${targetYear}|${divKey}` +
+    `|ref:${referenceDateKey(referenceDate)}` +
+    `|up:${stableHashHex(upcoming)}|ov:${stableHashHex(overrides)}` +
+    `|pool:${poolIds.join(',')}`;
 }
 function rngFrom(seed) {
   let a = seed >>> 0;
@@ -195,47 +395,50 @@ export function defaultForecastYear(now = new Date()) {
 const isUndisputedTitle = f => isTitle(f) && !/interim/i.test(f.tt || '');
 
 /* Cadência histórica: intervalos entre disputas undisputed da divisão
-   nos últimos 10 anos. Gamma por método dos momentos, com fallback
-   global quando a divisão tem poucos intervalos. */
+   nos últimos 10 anos. Gamma por método dos momentos da divisão,
+   encolhido para o pooled (7,83m, k=4,12) com peso w=n/(n+8) — ver
+   shrinkCadence. Divisão sem intervalos usa o pooled puro; não há
+   mais fallback global que apague a identidade da divisão nem teto
+   de shape em 5. */
 const cadenceCache = new Map();
 function titleCadence(divKey, now) {
   const cacheKey = `${divKey}|${now.toISOString().slice(0, 10)}|${S.fg?.length || 0}|${S.meta?.updated || ''}`;
   if (cadenceCache.has(cacheKey)) return cadenceCache.get(cacheKey);
   const cut = new Date(now.getTime() - 10 * 365.25 * DAY).toISOString().slice(0, 10);
-  const dates = [], globalDatesByDiv = new Map();
+  const dates = [];
   for (const f of S.fg || []) {
     if (!f.date || f.date < cut || !isUndisputedTitle(f)) continue;
-    if (!globalDatesByDiv.has(f.div)) globalDatesByDiv.set(f.div, []);
-    globalDatesByDiv.get(f.div).push(f.date);
     if (f.div === divKey) dates.push(f.date);
   }
-  const intervalsOf = ds => {
-    const sorted = [...ds].sort();
-    return sorted.slice(1).map((d, i) => monthsBetween(parseDay(sorted[i]), parseDay(d)))
-      .filter(x => x > 0.25 && x < 48);
-  };
-  let intervals = intervalsOf(dates);
-  let source = 'division-10y';
-  if (intervals.length < 3) {
-    intervals = [...globalDatesByDiv.values()].flatMap(intervalsOf);
-    source = 'global-10y-fallback';
-  }
-  const meanRaw = intervals.length
-    ? intervals.reduce((s, x) => s + x, 0) / intervals.length : 7.5;
-  const variance = intervals.length > 1
-    ? intervals.reduce((s, x) => s + (x - meanRaw) ** 2, 0) / intervals.length : 9;
-  const meanMonths = clamp(meanRaw, 4.5, 13);
-  const shape = clamp((meanRaw * meanRaw) / Math.max(variance, 1), 1.3, 5);
   const sorted = [...dates].sort();
+  const intervals = sorted.slice(1)
+    .map((d, i) => monthsBetween(parseDay(sorted[i]), parseDay(d)))
+    .filter(x => x > 0.25 && x < 48);
+  const n = intervals.length;
+  const meanRaw = n ? intervals.reduce((sum, x) => sum + x, 0) / n : null;
+  const variance = n > 1
+    ? intervals.reduce((sum, x) => sum + (x - meanRaw) ** 2, 0) / n : null;
+  /* Shape bruto por momentos, só com guarda larga anti-explosão quando
+     a variância amostral é quase zero; o shrinkage faz o resto. */
+  const shapeRaw = variance != null && variance > 0
+    ? clamp((meanRaw * meanRaw) / variance, 0.8, 15) : null;
+  const shrunk = shrinkCadence({ mean: meanRaw, shape: shapeRaw, n });
+  const { meanMonths, shape } = shrunk;
   const out = {
     meanMonths,
     shape,
     scale: meanMonths / shape,
     rate: 12 / meanMonths,
     count: dates.length,
-    intervalCount: intervals.length,
+    intervalCount: n,
     last: sorted.at(-1) || null,
-    source,
+    source: n ? 'division-shrunk-to-pooled' : 'pooled-prior',
+    rawMeanMonths: meanRaw,
+    rawShape: shapeRaw,
+    shrinkWeight: shrunk.weight,
+    pooledMeanMonths: shrunk.pooledMean,
+    pooledShape: shrunk.pooledShape,
+    priorIntervals: shrunk.priorIntervals,
   };
   cadenceCache.set(cacheKey, out);
   return out;
@@ -448,11 +651,24 @@ export function simulateDivision(spec, targetYear, now = new Date()) {
     else addExcluded(r.id, r.name, r.rank, e);
   }
 
-  const whrOf = id => {
+  /* WHR efetivo (ver resolveEffectiveWhr): whr_eff primeiro; fallback
+     WHR JS convergido - physDecay; analytics.whr bruto nunca entra. */
+  let jsWhrById = null;
+  const whrInfoOf = id => {
     const an = S.an?.fighters?.[id];
-    if (Number.isFinite(an?.whr)) return an.whr;
-    if (Number.isFinite(an?.whr_eff)) return an.whr_eff;
-    try { return getE('ALL').RM.get(id)?.cur ?? null; } catch { return null; }
+    if (Number.isFinite(an?.whr_eff)) return resolveEffectiveWhr({ whrEff: an.whr_eff });
+    if (!jsWhrById) {
+      try { jsWhrById = getE('ALL').RM; } catch { jsWhrById = new Map(); }
+    }
+    let physPen = Number.isFinite(an?.phys_pen) ? an.phys_pen : null;
+    if (physPen == null) {
+      try { physPen = physDecay(id)?.pen ?? null; } catch { physPen = null; }
+    }
+    return resolveEffectiveWhr({
+      jsWhr: jsWhrById.get(id)?.cur ?? null,
+      physPen,
+      rawWhr: an?.whr ?? null,
+    });
   };
 
   /* Até 5 extras por WHR fora do Top 10 oficial: mínimo 3 lutas UFC e
@@ -463,9 +679,10 @@ export function simulateDivision(spec, targetYear, now = new Date()) {
     if (byId.has(id) || (rankById.get(id)?.rank ?? 99) <= 10) continue;
     if ((an?.n || 0) < 3 || !an?.last) continue;
     if (monthsBetween(parseDay(an.last), now) > 18) continue;
-    const whr = whrOf(id);
-    if (!Number.isFinite(whr) || !elig(id).ok) continue;
-    whrExtras.push({ id, whr, rank: rankById.get(id)?.rank ?? null,
+    const whrInfo = whrInfoOf(id);
+    if (!Number.isFinite(whrInfo.value) || !elig(id).ok) continue;
+    whrExtras.push({ id, whr: whrInfo.value, whrSource: whrInfo.source,
+      rank: rankById.get(id)?.rank ?? null,
       name: S.F.get(id)?.name || rankById.get(id)?.name || id,
       next: nextById.get(id) || '' });
   }
@@ -543,12 +760,16 @@ export function simulateDivision(spec, targetYear, now = new Date()) {
     c.next = cleanNext(c.next || nextById.get(c.id) || '');
     c.injury = hasInjurySignal(c.next);
     c.longSurgery = hasLongSurgerySignal(c.next);
-    c.whr = Number.isFinite(c.whr) ? c.whr : whrOf(c.id);
+    if (!Number.isFinite(c.whr)) {
+      const whrInfo = whrInfoOf(c.id);
+      c.whr = whrInfo.value;
+      c.whrSource = whrInfo.source;
+    }
     const an = S.an?.fighters?.[c.id];
     c.age = Number.isFinite(an?.age) ? an.age : null;
     c.ageExcess = ageExcess(c.age, spec.kg);
     c.whrSd = Number.isFinite(an?.whr_sd) ? an.whr_sd : 220;
-    c.formSd = clamp(FORECAST_PARAMS.gamma * c.whrSd, 0.18, 0.45);
+    c.formSd = formSdFor(c.whrSd);
     c.rankScore = c.source === 'champion' ? rankScore(1) : rankScore(c.rank);
     c.scheduledSoon = scheduled.some(f => f.a === c.id || f.b === c.id);
   }
@@ -580,25 +801,25 @@ export function simulateDivision(spec, targetYear, now = new Date()) {
   const champOtherDivBooked = champ
     ? champScheduledOtherDivision(champ.id, spec.key, now, targetYear) : false;
 
-  /* Vacância: base empírica provisória de 4,5%/ano. Lesão genérica não
-     gera vacância automática; cirurgia longa, inatividade, excesso de
-     idade e mudança de divisão confirmada sobem o risco. */
-  let vacancyAnnual = 0;
-  if (champ) {
-    vacancyAnnual = FORECAST_PARAMS.vacancyBaseAnnual;
-    if (champInactiveMonths > 18) vacancyAnnual += 0.13;
-    else if (champInactiveMonths > 12) vacancyAnnual += 0.07;
-    else if (champInactiveMonths > 9) vacancyAnnual += 0.03;
-    vacancyAnnual += 0.012 * (champ.ageExcess || 0);
-    if (champ.longSurgery) vacancyAnnual += 0.10;
-    if (champOtherDivBooked) vacancyAnnual += 0.18;
-    if (champ.auditException && (champInactiveMonths > 9 || champOtherDivBooked)) {
-      vacancyAnnual += 0.12;
-    }
-  }
-  const vacancyProb = champ
-    ? Math.min(FORECAST_PARAMS.vacancyCap, 1 - Math.pow(1 - clamp(vacancyAnnual, 0, 0.85), horizonYears))
-    : 0;
+  /* Vacância v2.2 (compensação anti-escudo): idade/lesão não protegem o
+     campeão só porque a cadência cai. Taxa anual exata:
+     min(0,40; 0,045 + 0,035*Δidade + 0,08[lesão] + bônus_inatividade),
+     com bônus v2.1 de +0,03/+0,07/+0,13 acima de 9/12/18 meses. */
+  const vacancyAnnual = champ ? vacancyAnnualFor({
+    ageExcess: champ.ageExcess || 0,
+    injury: !!champ.injury,
+    inactiveMonths: champInactiveMonths,
+  }) : 0;
+  /* Probabilidade de vacância do detentor inicial no horizonte, pelo
+     hazard reaplicável (a taxa anual é que tem teto de 0,40; em
+     horizonte >1 ano ou com inatividade subindo, a prob. do episódio
+     pode passar de 0,40). Novos detentores sorteiam a própria posse. */
+  const vacancyProb = champ ? vacancyProbOverMonths({
+    ageExcess: champ.ageExcess || 0,
+    injury: !!champ.injury,
+    inactiveMonths: champInactiveMonths,
+    months: horizonYears * 12,
+  }) : 0;
 
   /* Blend preguiçoso em cache. probs() pode falhar para nome sem base;
      nesse caso, 50% neutro documentado, sem trocar de modelo. */
@@ -619,10 +840,20 @@ export function simulateDivision(spec, targetYear, now = new Date()) {
   const seasonWinProb = (a, b, eta) => fightProbFromBlend(
     blendProb(a, b), eta.get(a) || 0, eta.get(b) || 0);
 
-  const stamp = `${S.meta?.updated || ''}|${S.urk?.released || ''}|${S.ros?.updated || ''}|${S.an?.generated || ''}|${S.fg?.length || 0}|${pool.map(c => c.id).join(',')}`;
-  const rng = rngFrom(hashSeed(`${stamp}|v2.1|${targetYear}|${spec.key}`));
+  /* Semente determinística: base/ano/divisão + hash de upcoming (S.up)
+     e overrides (S.ov) + data de referência (dia de `now`). Mudou luta
+     marcada, override ou o dia de referência, muda a semente — o
+     resultado não finge ser o mesmo com entrada diferente. */
+  const baseStamp = `${S.meta?.updated || ''}|${S.urk?.released || ''}|${S.ros?.updated || ''}|${S.an?.generated || ''}|${S.fg?.length || 0}`;
+  const seedText = forecastSeedText({
+    baseStamp, targetYear, divKey: spec.key,
+    poolIds: pool.map(c => c.id),
+    upcoming: S.up || [], overrides: S.ov || {}, referenceDate: now,
+  });
+  const rng = rngFrom(hashSeed(seedText));
   const counts = new Map();
   let vacantEnd = 0, titleBoutsTotal = 0;
+  let vacancyEventsTotal = 0, forcedVacancyEventsTotal = 0;
 
   const initialLastFight = new Map(pool.map(c => [
     c.id, c.last ? parseDay(c.last)?.getTime() || 0 : 0,
@@ -656,7 +887,7 @@ export function simulateDivision(spec, targetYear, now = new Date()) {
   for (let sim = 0; sim < FORECAST_PARAMS.nSim; sim++) {
     const eta = new Map(), epsilon = new Map();
     for (const c of pool) {
-      eta.set(c.id, normal(rng) * c.whrSd);
+      eta.set(c.id, normal(rng) * c.formSd); // eta em logit, sd=formSd clampado
       epsilon.set(c.id, normal(rng) * FORECAST_PARAMS.epsilonSd);
     }
     const state = {
@@ -668,16 +899,41 @@ export function simulateDivision(spec, targetYear, now = new Date()) {
       titleBouts: 0,
     };
     let schedIdx = 0;
-    let vacancyDone = false;
-    let vacancyTime = Infinity;
-    if (champ && rng() < vacancyProb) {
-      const lambda = -Math.log(1 - clamp(vacancyAnnual, 0.0001, 0.85));
-      const u = rng();
-      const years = -Math.log(1 - u * (1 - Math.exp(-lambda * horizonYears))) / lambda;
-      vacancyTime = nowTime + years * 365.25 * DAY;
-    }
+    /* Vacância reaplicável por posse: cada detentor (inicial ou coroado
+       na temporada) tem seu próprio evento sorteado com a idade, lesão
+       e inatividade dele. tenureId invalida sorteio de posse anterior;
+       teto de vacâncias aleatórias por temporada + guarda de eventos
+       impedem loop vaga->coroa->vaga. Quem vaga entra em
+       excludedFromVacantIds e não disputa cinturão vago de novo na
+       mesma temporada (qualquer vacância, aleatória ou forçada); pode
+       desafiar o novo campeão em defesa, que não é disputa de vaga. */
+    let tenureId = 0;
+    let vacanciesUsed = 0;
+    let vacancyEvent = null;
+    const excludedFromVacantIds = new Set();
+    const scheduleVacancy = (holderId, fromTime, inactiveMonths) => {
+      if (!holderId || vacanciesUsed >= FORECAST_PARAMS.maxVacanciesPerSeason) return null;
+      const holder = byId.get(holderId);
+      const time = drawVacancyTime(rng, {
+        ageExcess: holder?.ageExcess || 0,
+        injury: !!holder?.injury,
+        inactiveMonths,
+        startTime: fromTime,
+        endTime,
+      });
+      return Number.isFinite(time) ? { holder: holderId, tenure: tenureId, time } : null;
+    };
+    if (champ) vacancyEvent = scheduleVacancy(champ.id, nowTime, champInactiveMonths);
     let vacantBoutTime = Infinity;
     let nextDefenseTime = Infinity;
+    /* v2.2: relógio da última defesa undisputed do detentor atual.
+       Começa na última disputa undisputed da divisão (ou última luta do
+       campeão, se a cadência não tiver data) e zera a cada disputa de
+       cinturão simulada. Ao cruzar 14 meses sem defender, dispara
+       vacância/unificação forçada. */
+    let lastDefenseTime = cadence.last
+      ? parseDay(cadence.last)?.getTime() || nowTime
+      : (champLast ? parseDay(champLast)?.getTime() || nowTime : nowTime);
     let announcedDone = false;
     let announcedTime = Infinity;
     const hasBookedUndisputed = scheduled.some(f => f.undisputed && f.aInPool && f.bInPool &&
@@ -710,7 +966,13 @@ export function simulateDivision(spec, targetYear, now = new Date()) {
           monthsBetween(new Date(state.rematch.time), new Date(time)) <= 12) {
         s -= FORECAST_PARAMS.rematchPenalty;
       }
-      return s;
+      /* v2.2: aperta o softmax multiplicando o vetor S_i por 1,25
+         (epsilon já sorteado com sd 0,25). A penalidade de inatividade
+         entra depois da escala para o piso do #1 valer no peso final:
+         exp(ln(0,85)) = 0,85, ou seja, no máximo -15%. */
+      const last = state.lastFight.get(c.id) || 0;
+      const inactiveMonths = last ? monthsBetween(new Date(last), new Date(time)) : 24;
+      return FORECAST_PARAMS.softmaxScale * s + inactivityPenalty(c.rank, inactiveMonths);
     };
     const pickSoftmax = (cands, time) => {
       const avail = cands.filter(c => available(c, time));
@@ -727,13 +989,19 @@ export function simulateDivision(spec, targetYear, now = new Date()) {
     };
     const afterTitleBout = (winner, loser, time) => {
       state.cur = winner;
+      lastDefenseTime = time;
       state.titleBouts++;
       state.rematch = loser ? { loser, champ: winner, time } : null;
-      state.eliminator.delete(winner);
-      if (loser) state.eliminator.delete(loser);
+      /* Disputar cinturão expira o bônus de eliminatória dos dois. */
+      expireEliminatorBonus(state.eliminator, winner, loser);
       const holder = byId.get(winner);
       nextDefenseTime = defenseDate(time, holder, null, !!holder?.injury && winner === champ?.id);
       vacantBoutTime = Infinity;
+      /* Nova posse (inclusive defesa mantida): novo sorteio de vacância
+         com os atributos do detentor; inatividade zera porque ele
+         acabou de lutar e volta a contar se não defender. */
+      tenureId++;
+      vacancyEvent = scheduleVacancy(winner, time, 0);
     };
     const updateMomentum = (winner, loser) => {
       if (byId.has(winner)) {
@@ -741,7 +1009,7 @@ export function simulateDivision(spec, targetYear, now = new Date()) {
       }
       if (byId.has(loser)) {
         state.momentum.set(loser, clamp((state.momentum.get(loser) || 0) - 0.35, -0.35, 1.15));
-        state.eliminator.delete(loser);
+        expireEliminatorBonus(state.eliminator, loser); // perder na temporada expira o bônus
       }
     };
 
@@ -749,20 +1017,49 @@ export function simulateDivision(spec, targetYear, now = new Date()) {
       const nextSched = schedIdx < datedScheduled.length ? datedScheduled[schedIdx] : null;
       const candidates = [
         nextSched ? [nextSched.time, 'scheduled'] : null,
-        vacancyTime !== Infinity && !vacancyDone ? [vacancyTime, 'vacancy'] : null,
+        vacancyEvent && state.cur === vacancyEvent.holder && tenureId === vacancyEvent.tenure
+          ? [vacancyEvent.time, 'vacancy'] : null,
         nextDefenseTime !== Infinity && state.cur ? [nextDefenseTime, 'defense'] : null,
         vacantBoutTime !== Infinity && !state.cur ? [vacantBoutTime, 'vacant'] : null,
         announcedTime !== Infinity && !announcedDone ? [announcedTime, 'announced'] : null,
+        state.cur && lastDefenseTime
+          ? [forcedVacancyTime(lastDefenseTime, nowTime), 'forced-vacancy']
+          : null,
       ].filter(Boolean).sort((a, b) => a[0] - b[0]);
       if (!candidates.length || candidates[0][0] > endTime) break;
       const [time, type] = candidates[0];
 
-      if (type === 'vacancy') {
-        vacancyDone = true;
-        if (state.cur && champ && state.cur === champ.id) {
+      if (type === 'vacancy' || type === 'forced-vacancy') {
+        /* Vacância aleatória atinge o detentor da posse sorteada (inicial
+           ou novo campeão); o gatilho de 14 meses atinge qualquer
+           detentor que cruze o limite sem defender. Quem vaga, por
+           qualquer caminho, fica fora de disputa de cinturão vago pelo
+           resto da temporada. Se a disputa vaga cair depois de 31/12,
+           a temporada termina em Vago. */
+        const holder = state.cur;
+        const applies = !!holder && (type === 'forced-vacancy' ||
+          (vacancyEvent && vacancyEvent.holder === holder && vacancyEvent.tenure === tenureId));
+        vacancyEvent = null;
+        if (applies) {
+          vacanciesUsed++;
+          vacancyEventsTotal++;
+          if (type === 'forced-vacancy') forcedVacancyEventsTotal++;
+          excludedFromVacantIds.add(holder);
+          expireEliminatorBonus(state.eliminator, holder);
           state.cur = null;
           state.rematch = null;
           nextDefenseTime = Infinity;
+          if (announcedTitle && !announcedDone &&
+              (type === 'forced-vacancy' || excludedFromVacantIds.has(announcedTitle.b))) {
+            /* Forçada: desafiante anunciado vira caminho forte na
+               unificação, sem segundo evento duplicado. Se o anunciado
+               é quem vagou, a anunciada morre e agenda-se a vaga. */
+            if (!excludedFromVacantIds.has(announcedTitle.b)) {
+              state.eliminator.add(announcedTitle.b);
+            }
+            announcedDone = true;
+            announcedTime = Infinity;
+          }
           if (!announcedTitle || announcedDone) {
             const mean = clamp(cadence.meanMonths * 0.6, 3, 7);
             vacantBoutTime = time + sampleGamma(rng, 2.2, mean / 2.2) * MONTH_MS;
@@ -774,7 +1071,16 @@ export function simulateDivision(spec, targetYear, now = new Date()) {
       if (type === 'announced') {
         const f = announcedTitle;
         if (!state.cur) {
-          const opp = pickSoftmax(pool.filter(c => c.id !== f.b), time);
+          if (excludedFromVacantIds.has(f.b)) {
+            /* Anunciado vagou antes: não volta à vaga; agenda disputa vaga. */
+            announcedDone = true;
+            announcedTime = Infinity;
+            const mean = clamp(cadence.meanMonths * 0.6, 3, 7);
+            vacantBoutTime = time + sampleGamma(rng, 2.2, mean / 2.2) * MONTH_MS;
+            continue;
+          }
+          const opp = pickSoftmax(pool.filter(c => c.id !== f.b &&
+            !excludedFromVacantIds.has(c.id)), time);
           if (!opp) { announcedTime = time + 30 * DAY; continue; }
           announcedDone = true;
           const winner = rng() < seasonWinProb(f.b, opp, eta) ? f.b : opp;
@@ -791,10 +1097,11 @@ export function simulateDivision(spec, targetYear, now = new Date()) {
         state.lastFight.set(winner, time);
         state.lastFight.set(loser, time);
         updateMomentum(winner, loser);
+        /* Disputa de cinturão anunciada expira o bônus dos dois, mesmo
+           se o detentor atual já for outro e ninguém for coroado. */
+        expireEliminatorBonus(state.eliminator, f.a, f.b);
         if (state.cur === f.a || state.cur === f.b) {
           afterTitleBout(winner, loser, time);
-        } else if (byId.has(winner) && winner !== state.cur) {
-          state.eliminator.add(winner);
         }
         continue;
       }
@@ -813,8 +1120,9 @@ export function simulateDivision(spec, targetYear, now = new Date()) {
       }
 
       if (type === 'vacant') {
-        const a = pickSoftmax(pool, time);
-        const b = a ? pickSoftmax(pool.filter(c => c.id !== a), time) : null;
+        const vacantPool = pool.filter(c => !excludedFromVacantIds.has(c.id));
+        const a = pickSoftmax(vacantPool, time);
+        const b = a ? pickSoftmax(vacantPool.filter(c => c.id !== a), time) : null;
         if (!a || !b) { vacantBoutTime = time + 30 * DAY; continue; }
         const winner = rng() < seasonWinProb(a, b, eta) ? a : b;
         const loser = winner === a ? b : a;
@@ -833,14 +1141,20 @@ export function simulateDivision(spec, targetYear, now = new Date()) {
       if (byId.has(f.b)) state.lastFight.set(f.b, time);
       updateMomentum(winner, loser);
 
+      /* Marcada undisputed é disputa de cinturão: expira o bônus dos
+         dois mesmo se não coroar (detentor é outro, ou cinturão vago
+         com ex-campeão excluído da vaga na temporada). */
+      if (f.undisputed) expireEliminatorBonus(state.eliminator, f.a, f.b);
       const canCrown = f.undisputed && f.aInPool && f.bInPool &&
-        (!state.cur || f.a === state.cur || f.b === state.cur);
+        (state.cur
+          ? (f.a === state.cur || f.b === state.cur)
+          : !excludedFromVacantIds.has(f.a) && !excludedFromVacantIds.has(f.b));
       if (canCrown) {
         afterTitleBout(winner, loser, time);
       } else {
         const oppRank = winner === f.a ? f.bRank : f.aRank;
         const oppIsChamp = !!champ && loser === champ.id;
-        if (byId.has(winner) && winner !== state.cur &&
+        if (!f.undisputed && byId.has(winner) && winner !== state.cur &&
             (f.kind === 'eliminator' || oppIsChamp || (oppRank != null && oppRank <= 5))) {
           state.eliminator.add(winner);
         }
@@ -892,7 +1206,10 @@ export function simulateDivision(spec, targetYear, now = new Date()) {
     }))
     .sort((a, b) => b.pct - a.pct || b.zWhr - a.zWhr);
   const vacantPct = (vacantEnd / FORECAST_PARAMS.nSim) * 100;
-  const displayed = ranked.filter(c => c.pct >= FORECAST_PARAMS.displayCutPct).slice(0, 3);
+  /* v2.2: Top 3 sempre preenchido com os 3 maiores >=2%. Outros soma
+     do 4º em diante; se o 3º tiver <2%, ele não é exibido e sua massa
+     entra em Outros, mantendo Top exibido + Outros + Vago = 100%. */
+  const displayed = ranked.slice(0, 3).filter(c => c.pct >= FORECAST_PARAMS.displayCutPct);
   const othersPct = Math.max(0, 100 - vacantPct - displayed.reduce((s, c) => s + c.pct, 0));
   const displayItems = [
     ...displayed.map(c => ({ key: c.id, pct: c.pct })),
@@ -918,6 +1235,7 @@ export function simulateDivision(spec, targetYear, now = new Date()) {
     scheduled,
     announcedTitle,
     scheduledTitles: scheduled.filter(f => f.undisputed),
+    shortHeader: forecastShortHeader(scheduled),
     excluded,
     pool: ranked,
     poolSize: ranked.length,
@@ -929,9 +1247,17 @@ export function simulateDivision(spec, targetYear, now = new Date()) {
     cadenceCount: cadence.count,
     cadenceIntervalCount: cadence.intervalCount,
     cadenceSource: cadence.source,
+    cadenceRawMeanMonths: cadence.rawMeanMonths,
+    cadenceRawShape: cadence.rawShape,
+    cadenceShrinkWeight: cadence.shrinkWeight,
+    cadencePooledMeanMonths: cadence.pooledMeanMonths,
+    cadencePooledShape: cadence.pooledShape,
     expectedBouts: titleBoutsTotal / FORECAST_PARAMS.nSim,
     vacancyProb: vacancyProb * 100,
     vacancyAnnual: vacancyAnnual * 100,
+    vacancyEventsPerSim: vacancyEventsTotal / FORECAST_PARAMS.nSim,
+    forcedVacancyEventsPerSim: forcedVacancyEventsTotal / FORECAST_PARAMS.nSim,
+    seedHash: stableHashHex(seedText),
     champInactiveMonths,
     top: displayed,
     othersPct,
@@ -943,13 +1269,17 @@ export function simulateDivision(spec, targetYear, now = new Date()) {
   };
 }
 
-const forecastCacheKey = year =>
-  `v2.1|${year}|${S.meta?.updated || ''}|${S.urk?.released || ''}|${S.ros?.updated || ''}|${S.an?.generated || ''}|${S.fg?.length || 0}|${S.pt}`;
+/* Cache alinhado à semente: base/ano + hash upcoming/overrides + dia
+   de referência. Sem isso, trocar S.up/S.ov na sessão devolveria o
+   resultado velho com semente nova prometida. */
+const forecastCacheKey = (year, now = new Date()) =>
+  `v2.2|${year}|${S.meta?.updated || ''}|${S.urk?.released || ''}|${S.ros?.updated || ''}|${S.an?.generated || ''}|${S.fg?.length || 0}` +
+  `|ref:${referenceDateKey(now)}|up:${stableHashHex(S.up || [])}|ov:${stableHashHex(S.ov || {})}|${S.pt}`;
 
 export function forecastResults(year) {
-  const key = forecastCacheKey(year);
+  const now = new Date();
+  const key = forecastCacheKey(year, now);
   if (!cache.has(key)) {
-    const now = new Date();
     cache.set(key, FORECAST_DIVS.map(d => simulateDivision(d, year, now)).filter(Boolean));
   }
   return cache.get(key);
@@ -968,14 +1298,14 @@ export function forecastExportSpec(year, results, group = null) {
   const footer = [
     T(`Base ${baseDate} · Linear/undisputed belt · ${nSimText} scenarios per division`,
       `Base ${baseDate} · Cinturão linear/undisputed · ${nSimText} cenários por divisão`),
-    T('Others = candidates below 4% or outside the displayed Top 3 · Vacant = no undisputed champion on Dec 31',
-      'Outros = candidatos abaixo de 4% ou fora do Top 3 exibido · Vago = sem campeão undisputed em 31/12'),
+    T('Others = 4th place onward (displayed Top 3 are the three largest at 2% or more) · Vacant = no undisputed champion on Dec 31',
+      'Outros = do 4º em diante (Top 3 exibido são os três maiores com pelo menos 2%) · Vago = sem campeão undisputed em 31/12'),
     T('Roster cuts are listed per division. Provisional parameters pending walk-forward backtest.',
       'Cortes de roster listados por divisão. Parâmetros provisórios, pendentes de backtest walk-forward.'),
   ];
   const methodology = T(
-    'Method: hard roster/division eligibility; champion + eligible official Top 10 + up to 5 WHR extras; Blend fight probabilities with temperature 1.08 and latent season form; softmax matchmaking; Gamma renewal cadence; explicit Vacant state. Integer percentages; candidates below 4% go to Others.',
-    'Método: elegibilidade dura por roster/divisão; campeão + Top 10 oficial elegível + até 5 extras por WHR; probabilidades Blend com temperatura 1,08 e forma latente da temporada; matchmaking softmax; cadência de renovação Gamma; estado Vago explícito. Percentuais inteiros; candidatos abaixo de 4% vão para Outros.');
+    'Method: hard roster/division eligibility; champion + eligible official Top 10 + up to 5 extras by effective WHR (whr_eff, never raw WHR); Blend fight probabilities with temperature 1.08 and latent season form sd=clamp(gamma*whr_sd, 0.18, 0.45); softmax matchmaking scaled by 1.25 with epsilon sd 0.25 and eliminator bonus expiring after a title bout or a loss; Gamma renewal cadence shrunk division-to-pooled (7.83mo, k=4.12, weight n/(n+8)); vacancy hazard reapplied to every holder, former champion out of vacant-belt bouts for the season; explicit Vacant state. Integer percentages; displayed Top 3 are the three largest at 2% or more and Others starts at 4th.',
+    'Método: elegibilidade dura por roster/divisão; campeão + Top 10 oficial elegível + até 5 extras por WHR efetivo (whr_eff, nunca WHR bruto); probabilidades Blend com temperatura 1,08 e forma latente da temporada sd=clamp(gama*whr_sd, 0,18, 0,45); matchmaking softmax multiplicado por 1,25 com epsilon sd 0,25 e bônus de eliminatória expirando após disputar cinturão ou perder; cadência de renovação Gamma com shrinkage divisão→pooled (7,83m, k=4,12, peso n/(n+8)); hazard de vacância reaplicado a cada detentor, ex-campeão fora de disputa de vaga na temporada; estado Vago explícito. Percentuais inteiros; Top 3 exibido são os três maiores com pelo menos 2% e Outros começa no 4º.');
   return {
     kind: 'forecast',
     layout: group ? 'social' : 'complete',
@@ -1018,6 +1348,7 @@ export function forecastExportSpec(year, results, group = null) {
       expectedBouts: r.expectedBouts,
       cadence: r.cadence,
       excludedText: excludedText(r),
+      header: r.shortHeader,
       scheduled: r.scheduled.map(f => ({
         date: f.date, aName: f.aName, bName: f.bName, kind: f.kind,
         announced: !!f.announced, inferredTitle: !!f.inferredTitle,
@@ -1167,8 +1498,8 @@ export function vForecast() {
           </select>
         </label>
         <p id="forecast-note" class="mu sm">${T(
-          `${nSimText} simulations per division. Integer percentages; candidates below 4% go to Others. Same data, same result.`,
-          `${nSimText} simulações por divisão. Percentuais inteiros; candidatos abaixo de 4% vão para Outros. Mesma base, mesmo resultado.`)}</p>
+          `${nSimText} simulations per division. Integer percentages; Top 3 shown at 2% or more, Others from 4th onward. Same data, same result.`,
+          `${nSimText} simulações por divisão. Percentuais inteiros; Top 3 exibido com pelo menos 2%, Outros do 4º em diante. Mesma base, mesmo resultado.`)}</p>
       </div>
 
       <section class="fcst-summary" aria-label="${esc(T('Forecast summary', 'Resumo do prognóstico'))}">
@@ -1186,17 +1517,17 @@ export function vForecast() {
           'Estimand: undisputed/linear champion on Dec 31, excluding interim and BMF belts. If vacancy happens and no new undisputed bout is completed by Dec 31, that season counts as Vacant, so displayed Top 3 + Others + Vacant sum to 100%.',
           'Estimando: campeão undisputed/linear em 31/12, excluindo cinturão interino e BMF. Se houver vacância sem nova disputa undisputed concluída até 31/12, a temporada conta como Vago; assim Top 3 exibido + Outros + Vago somam 100%.')}</p>
         <p>${T(
-          'Eligibility is hard: active roster and roster_div equal to the division. The pool is champion + eligible official Top 10 + up to 5 WHR extras outside the Top 10 (minimum 3 UFC fights and one fight in the last 18 months) + eligible fighters booked against the Top 10. The official champion remains the initial holder even under roster/status divergence, with an audit badge; extra vacancy penalty only applies if inactive over 9 months or booked in another division.',
-          'A elegibilidade é dura: roster ativo e roster_div igual à divisão. O pool é campeão + Top 10 oficial elegível + até 5 extras por WHR fora do Top 10 (mínimo de 3 lutas no UFC e uma luta nos últimos 18 meses) + elegíveis com luta marcada contra o Top 10. O campeão oficial continua detentor inicial mesmo com divergência de roster/status, com selo de auditoria; penalidade extra de vacância só se inativo há mais de 9 meses ou com luta marcada em outra divisão.')}</p>
+          'Eligibility is hard: active roster and roster_div equal to the division. The pool is champion + eligible official Top 10 + up to 5 extras by effective WHR (whr_eff; fallback converged JS WHR minus physDecay, never raw analytics WHR) outside the Top 10 (minimum 3 UFC fights and one fight in the last 18 months) + eligible fighters booked against the Top 10. The official champion remains the initial holder even under roster/status divergence, with an audit badge.',
+          'A elegibilidade é dura: roster ativo e roster_div igual à divisão. O pool é campeão + Top 10 oficial elegível + até 5 extras por WHR efetivo (whr_eff; fallback WHR JS convergido menos physDecay, nunca o WHR bruto do analytics) fora do Top 10 (mínimo de 3 lutas no UFC e uma luta nos últimos 18 meses) + elegíveis com luta marcada contra o Top 10. O campeão oficial continua detentor inicial mesmo com divergência de roster/status, com selo de auditoria.')}</p>
         <p>${T(
-          'Fight probability always uses Blend: logit(p) = logit(pBlend)/1.08 + gamma*(etaA-etaB), where eta is latent season form proportional to WHR uncertainty. No fixed 0.82 shrink and no model switching. Age adds no extra fight-probability penalty beyond the base models; it only affects vacancy and cadence, with thresholds 35 years up to 66 kg, 37 years from 70-84 kg and 39 years at 93/120 kg.',
-          'A probabilidade de luta usa sempre o Blend: logit(p) = logit(pBlend)/1,08 + gama*(etaA-etaB), com eta como forma latente da temporada proporcional à incerteza do WHR. Sem encolhimento fixo de 0,82 e sem troca de modelo. Idade não recebe penalidade extra em p(luta) além dos modelos base; ela atua só em vacância e cadência, com limiares de 35 anos até 66 kg, 37 anos de 70-84 kg e 39 anos em 93/120 kg.')}</p>
+          'Fight probability always uses Blend: logit(p) = logit(pBlend)/1.08 + etaA - etaB, where eta is latent season form in logit scale with sd formSd=clamp(gamma*whr_sd, 0.18, 0.45), gamma=1/800. No fixed 0.82 shrink and no model switching. Age adds no extra fight-probability penalty beyond the base models; it only affects vacancy and cadence, with thresholds 35 years up to 66 kg, 37 years from 70-84 kg and 39 years at 93/120 kg.',
+          'A probabilidade de luta usa sempre o Blend: logit(p) = logit(pBlend)/1,08 + etaA - etaB, com eta como forma latente da temporada em escala de logit, desvio formSd=clamp(gama*whr_sd, 0,18, 0,45), gama=1/800. Sem encolhimento fixo de 0,82 e sem troca de modelo. Idade não recebe penalidade extra em p(luta) além dos modelos base; ela atua só em vacância e cadência, com limiares de 35 anos até 66 kg, 37 anos de 70-84 kg e 39 anos em 93/120 kg.')}</p>
         <p>${T(
-          'Challenger matchmaking is an orthogonal softmax: rank score, standardized WHR, momentum (win streak capped at 5 plus finishes in the last 3), eliminator indicator and one matchmaking noise per fighter-season. Only fighters available at least 90 days after their last simulated fight can challenge. Immediate rematch against the same champion within 12 months takes a moderate score penalty.',
-          'O matchmaking do desafiante é softmax ortogonal: escore de ranking, WHR padronizado, momentum (sequência com teto 5 + interrupções nas últimas 3), indicador de eliminatória e um ruído de negociação por lutador-temporada. Só desafia quem está disponível com pelo menos 90 dias desde a última luta simulada. Revanche imediata contra o mesmo campeão em até 12 meses recebe penalidade moderada no escore.')}</p>
+          'Challenger matchmaking is an orthogonal softmax: rank score, standardized effective WHR, momentum (win streak capped at 5 plus finishes in the last 3), eliminator indicator (+1.75, expiring after contesting a title bout or losing any bout in the season) and one matchmaking noise per fighter-season (epsilon sd 0.25), with the whole score vector multiplied by 1.25 in v2.2. Inactivity after 9 months penalizes the logit, but the official #1 is protected: that penalty is floored at ln(0.85), at most -15% in softmax weight. Only fighters available at least 90 days after their last simulated fight can challenge. Immediate rematch against the same champion within 12 months takes a moderate score penalty.',
+          'O matchmaking do desafiante é softmax ortogonal: escore de ranking, WHR efetivo padronizado, momentum (sequência com teto 5 + interrupções nas últimas 3), indicador de eliminatória (+1,75, expirando após disputar cinturão ou perder qualquer luta na temporada) e um ruído de negociação por lutador-temporada (epsilon sd 0,25), com o vetor de escores multiplicado por 1,25 na v2.2. Inatividade acima de 9 meses penaliza o logit, mas o #1 oficial é protegido: essa penalidade tem piso ln(0,85), no máximo -15% no peso softmax. Só desafia quem está disponível com pelo menos 90 dias desde a última luta simulada. Revanche imediata contra o mesmo campeão em até 12 meses recebe penalidade moderada no escore.')}</p>
         <p>${T(
-          'Booked bouts happen on their dates; champion-vs-ranked bouts in upcoming data count as linear title bouts even if the title flag is missing, and reciprocal champion/challenger next fields without a booked date enter as an announced title bout at an uncertain first-defense date. Extra defenses follow a Gamma renewal process estimated from undisputed title-bout intervals in the division over the last 10 years, conditioned on time already elapsed since the last undisputed bout. Age excess stretches the expected interval by 5% per year; injury signal delays the next defense by about 4 months without automatic vacancy. Vacancy starts near 4.5%/year and rises with inactivity, age excess, long surgery or confirmed division move, capped at 40% over the horizon.',
-          'Lutas marcadas acontecem nas datas; campeão contra ranqueado nos dados de próximos eventos conta como disputa linear mesmo sem flag de título, e next recíproco campeão/desafiante sem data entra como disputa anunciada em data incerta de primeira defesa provável. Defesas extras seguem processo de renovação Gamma estimado dos intervalos entre disputas undisputed da divisão nos últimos 10 anos, condicionado ao tempo já decorrido desde a última disputa. Excesso de idade alonga o intervalo esperado em 5% ao ano; sinal de lesão atrasa a próxima defesa em cerca de 4 meses, sem vacância automática. A vacância parte de cerca de 4,5%/ano e sobe com inatividade, excesso de idade, cirurgia longa ou mudança de divisão confirmada, com teto de 40% no horizonte.')}</p>
+          'Booked bouts happen on their dates; champion-vs-ranked bouts in upcoming data count as linear title bouts even if the title flag is missing, and reciprocal champion/challenger next fields without a booked date enter as an announced title bout at an uncertain first-defense date. Extra defenses follow a Gamma renewal process from undisputed title-bout intervals in the division over the last 10 years, shrunk toward the pooled cadence (mean 7.83 months, shape k=4.12) with division weight w=n/(n+8) for n intervals, mean linearly and shape in log scale, conditioned on time already elapsed since the last undisputed bout. Age excess stretches the expected interval by 5% per year; injury signal delays the next defense by about 4 months without automatic vacancy. Annual vacancy in v2.2 is min(40%; 4.5% + 3.5% per year of age excess + 8% if injury signal + inactivity bonus of 3/7/13 points above 9/12/18 months), applied as a hazard re-drawn for every holder crowned during the season with the age, injury signal and inactivity of that holder. If the holder crosses 14 months without defending inside the simulated season, forced vacancy/unification triggers; whoever vacates, by any path, cannot contest a vacant belt again that season. The deterministic seed hashes base/year/division plus upcoming, overrides and the reference date.',
+          'Lutas marcadas acontecem nas datas; campeão contra ranqueado nos dados de próximos eventos conta como disputa linear mesmo sem flag de título, e next recíproco campeão/desafiante sem data entra como disputa anunciada em data incerta de primeira defesa provável. Defesas extras seguem processo de renovação Gamma dos intervalos entre disputas undisputed da divisão nos últimos 10 anos, com shrinkage para a cadência pooled (média 7,83 meses, shape k=4,12) e peso da divisão w=n/(n+8) para n intervalos, média linear e shape em escala log, condicionado ao tempo já decorrido desde a última disputa. Excesso de idade alonga o intervalo esperado em 5% ao ano; sinal de lesão atrasa a próxima defesa em cerca de 4 meses, sem vacância automática. A vacância anual na v2.2 é min(40%; 4,5% + 3,5% por ano de excesso de idade + 8% se houver sinal de lesão + bônus de inatividade de 3/7/13 pontos acima de 9/12/18 meses), aplicada como hazard resorteado para cada detentor coroado na temporada, com idade, sinal de lesão e inatividade dele. Se o detentor cruzar 14 meses sem defender dentro da temporada simulada, dispara vacância/unificação forçada; quem vaga, por qualquer caminho, não disputa cinturão vago de novo na temporada. A semente determinística faz hash de base/ano/divisão mais upcoming, overrides e data de referência.')}</p>
         <p>${T(
           'Percentages are integers because Monte Carlo error is around one percentage point. Parameters are provisional until the walk-forward backtest with frozen historical snapshots calibrates temperature, latent-form scale and matchmaking betas.',
           'Os percentuais são inteiros porque o erro Monte Carlo fica em torno de um ponto percentual. Os parâmetros são provisórios até o backtest walk-forward com snapshots históricos congelados calibrar temperatura, escala da forma latente e betas de matchmaking.')}</p>

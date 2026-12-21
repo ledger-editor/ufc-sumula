@@ -1,7 +1,7 @@
 /* js/views/studio.js — Fase 2 (ES Modules). Estúdio (registra window.XV.studio, window.XP, window.XCARD). */
 import { $, M, S, T, U, YR, av, esc, fmt, mid, name, photoOf, saveMe } from '../state.js';
 import { fetchJson } from '../data.js';
-import { STD, cls, divOf, fightHome, fmapAll, getE, isDivElig, pc, physDecay, pre, scope, wearIdx, whr } from '../models.js';
+import { CANONICAL_PARAMS, STD, cls, divOf, fightHome, fmapAll, getE, isDivElig, pc, physDecay, pre, scope, wearIdx, whr } from '../models.js';
 import { isOnRoster } from '../ui.js';
 import { XEXP } from '../export.js';
 
@@ -180,7 +180,7 @@ export const wearD = r => { const m = wearIdx(); return (m.get(r.fid + '|' + r.i
     const L = AL(), cdivs = [...new Set(Object.values(Z.cards).flatMap(c => cDivs(c)))].filter(d => !['Catch Weight', 'Open Weight', 'Outros'].includes(d)).sort();
     const sOpts = [[0, T('Overall (OVR)', 'Geral (GER)')], ...AK.map((k, i) => [i + 1, L[k]])];
     const topList = Object.entries(Z.cards).filter(([id, c]) => Z.cdiv === 'ALL' || cDivs(c).includes(Z.cdiv)).sort((x, y) => y[1][Z.csort] - x[1][Z.csort] || y[1][0] - x[1][0]).slice(0, 50);
-    let h = `<p class="mu sm">${T('Scientific FIFA-style attributes on a full 48–98 scale: z-score by division, strength of schedule (rival ELO), Bayesian shrinkage and title equity. The overall is calibrated against the whole population, so every grade from 48 to 98 is occupied and the best and worst are real extremes, not caps.', 'Atributos científicos estilo FIFA em escala cheia de 48 a 98: z-score por divisão, força do calendário (ELO dos rivais), encolhimento bayesiano e currículo de cinturão. O overall é calibrado contra a população inteira, então toda nota de 48 a 98 é ocupada e o melhor e o pior são extremos de verdade, não tetos.')}</p><div class="xs">${slot('a', T('Fighter A', 'Lutador A'), 'c')}${slot('b', T('Compare with (optional)', 'Comparar com (opcional)'), 'c')}</div>`;
+    let h = `<p class="mu sm">${T('Scientific FIFA-style attributes on a full 48–98 scale: z-score by division, strength of schedule (rival ELO), Bayesian shrinkage and title equity. They are a retrospective career-to-date snapshot, not what was known before each past fight. The overall is calibrated against the whole population, so every grade from 48 to 98 is occupied and the best and worst are real extremes, not caps.', 'Atributos científicos estilo FIFA em escala cheia de 48 a 98: z-score por divisão, força do calendário (ELO dos rivais), encolhimento bayesiano e currículo de cinturão. São um retrato retrospectivo da carreira até hoje, não o que se sabia antes de cada luta passada. O overall é calibrado contra a população inteira, então toda nota de 48 a 98 é ocupada e o melhor e o pior são extremos de verdade, não tetos.')}</p><div class="xs">${slot('a', T('Fighter A', 'Lutador A'), 'c')}${slot('b', T('Compare with (optional)', 'Comparar com (opcional)'), 'c')}</div>`;
     if (Z.a && !Z.cards[Z.a]) h += `<p class="dn sm">${T('This fighter has no card yet (no UFC fight with recorded statistics).', 'Este lutador ainda não tem card (nenhuma luta no UFC com estatísticas registradas).')}</p>`;
     if (Z.a && Z.cards[Z.a]) {
       h += `<div class="xs"><div>${cardHtml(Z.a)}</div>${Z.b && Z.cards[Z.b] ? `<div>${cardHtml(Z.b)}</div>` : ''}</div>${radar(Z.a, Z.b && Z.cards[Z.b] ? Z.b : null)}
@@ -416,7 +416,7 @@ export const wearD = r => { const m = wearIdx(); return (m.get(r.fid + '|' + r.i
     const el = $('#zt'); if (!el) return;
     el.innerHTML = `<p class="mu">${T('Recalculating the whole history…', 'Recalculando a história inteira…')}</p>`;
     setTimeout(() => {
-      const L1 = scope('ALL').map(f => Z.fl.has(f.id) ? {...f, res: f.res === 'a' ? 'b' : f.res === 'b' ? 'a' : f.res} : f), E0 = getE('ALL'), E1 = whr(L1, S.P);
+      const L1 = scope('ALL').map(f => Z.fl.has(f.id) ? {...f, res: f.res === 'a' ? 'b' : f.res === 'b' ? 'a' : f.res} : f), E0 = getE('ALL'), E1 = whr(L1, CANONICAL_PARAMS);   /* mesmo parâmetro dos dois lados: só as lutas viradas mudam */
       const rows = [...E1.RM.values()].filter(x => E0.RM.has(x.id)).map(x => ({id:x.id, d:x.cur - E0.RM.get(x.id).cur, c0:E0.RM.get(x.id).cur, c1:x.cur, n:x.n}));
       const big = rows.filter(r => r.n >= 3).sort((a, b) => Math.abs(b.d) - Math.abs(a.d)).slice(0, 10), rows_ = b => b.map(r => [T('Rating', 'Nota'), nm(r.id), '', Math.round(r.c0), Math.round(r.c1), (r.d >= 0 ? '+' : '') + r.d.toFixed(0)]);
       el.innerHTML = `<h2>${T('Biggest changes in current rating', 'Maiores mudanças na nota atual')}</h2><div class="card" style="padding:.8rem 1.1rem">${big.map(r => `<div class="sr" style="grid-template-columns:1fr auto auto"><a href="#/fighter/${r.id}"><b>${esc(nm(r.id))}</b></a><span class="mu">${Math.round(r.c0)} →${Math.round(r.c1)}</span><b class="${r.d >= 0 ? 'up' : 'dn'}">${r.d >= 0 ? '+' : ''}${r.d.toFixed(0)}</b></div>`).join('')}</div>`;

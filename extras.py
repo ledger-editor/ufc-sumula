@@ -21,9 +21,15 @@ FOLDS = 5
 TOURN_RE = re.compile(r"ultimate fighter|\btuf\b|road to ufc|tournament|ultimate ultimate|ultimate japan", re.I)
 
 
+BMF_RE = re.compile(r"\bbmf\b", re.I)
+
+
 def is_real_title(f):
+    # Alinhado a analytics.py, scraper.py e js/models.js (isTitle): BMF é
+    # cinturão simbólico (segue a categoria, mas não é título divisional) e
+    # torneio/TUF/Road to UFC também não conta como disputa de cinturão.
     tt = (f.get("tt") or "").lower()
-    if TOURN_RE.search(tt):
+    if TOURN_RE.search(tt) or BMF_RE.search(tt):
         return False
     return bool(f.get("title")) or "championship" in tt
 

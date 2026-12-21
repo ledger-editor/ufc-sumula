@@ -1,6 +1,6 @@
 /* js/views/rankings.js — Fase 2 (ES Modules). Tela Rankings. */
 import { $, M, S, T, YR, empty, esc, fmt } from '../state.js';
-import { NONSTD, divHs, dm, getE, holdoutAll, isDivElig, p4p, physDecay } from '../models.js';
+import { CANONICAL_PARAMS, NONSTD, divHs, dm, getE, holdoutAll, isDivElig, p4p, physDecay } from '../models.js';
 import { isOnRoster, runT } from '../ui.js';
 import { XEXP } from '../export.js';
 
@@ -18,7 +18,7 @@ export function vRank() {
   <label>${T('Division', 'Divisão')}<select id="dv"><option value="ALL">${T('General (all fights)', 'Geral (todas as lutas)')}</option><option value="P4P">${T('Pound-for-pound (z-score by division)', 'Pound-for-pound (z-score por divisão)')}</option>${divs.map(d => `<option>${esc(d)}</option>`).join('')}</select></label>
 </div>`);
   const mEl = $('#m');
-  mEl.insertAdjacentHTML('beforeend', `<details class="card" style="margin-bottom:1rem;padding:.2rem 1rem .9rem"><summary style="padding:.7rem 0">⚙️ ${T('Model parameters (volatility, weights, activity filter)', 'Parâmetros do Modelo (Volatilidade, Pesos, Filtro de Atividade)')}</summary><div class="ctl" style="margin-top:.4rem">${C.map(([k, l, s]) => `<label>${l}<input data-p="${k}" type="number" step="${s}" min="0" value="${P[k]}"></label>`).join('')}</div><button id="rstP" style="margin-top:.6rem">${T('Restore default', 'Restaurar padrão')}</button></details>
+  mEl.insertAdjacentHTML('beforeend', `<details class="card" style="margin-bottom:1rem;padding:.2rem 1rem .9rem"><summary style="padding:.7rem 0">⚙️ ${T('Explore parameters (this screen only)', 'Explorar parâmetros (só nesta tela)')}</summary><p class="mu sm">${T('Exploration only: these sliders change this Rankings view and are saved on this device, but they do not change the public probabilities, Lab, Simulator or Forecast, which always use the fixed canonical configuration (volatility 80, method weight 1, title bonus 0.25).', 'Só exploração: estes controles mudam esta tela de Rankings e ficam salvos neste aparelho, mas não alteram as probabilidades públicas, o Lab, o Simulador nem o Forecast, que usam sempre a configuração canônica fixa (volatilidade 80, peso do método 1, bônus de cinturão 0,25).')}</p><div class="ctl" style="margin-top:.4rem">${C.map(([k, l, s]) => `<label>${l}<input data-p="${k}" type="number" step="${s}" min="0" value="${P[k]}"></label>`).join('')}</div><button id="rstP" style="margin-top:.6rem">${T('Restore default', 'Restaurar padrão')}</button></details>
   <p class="mu sm" id="cal"></p><div id="rk"></div><div id="tn8"></div>
   <details class="card"><summary>${T('How the numbers are calculated', 'Como os números são calculados')}</summary>
   <p><b>${T('Strength', 'Força')}:</b> ${T('Whole-History Rating (Coulom, 2008) estimates each fighter’s rating at every fight using the entire history, before and after it, so a win over someone who later became elite is worth more. Win chance follows the Bradley–Terry/Elo logistic curve (1952, 1978); ratings drift slowly over time like a random walk (Glickman, 1999).', 'O Whole-History Rating (Coulom, 2008) estima a nota de cada lutador em cada luta usando todo o histórico, antes e depois dela, então uma vitória sobre quem depois virou elite vale mais. A chance de vitória segue a curva logística de Bradley–Terry/Elo (1952, 1978), e a nota varia devagar no tempo como um passeio aleatório (Glickman, 1999).')}</p>
@@ -27,7 +27,9 @@ export function vRank() {
   <p><b>${T('Official UFC Rankings', 'Ranking Oficial do UFC')}:</b> ${T('compares the official media-voted UFC Top 15 with each fighter’s WHR rank in the same division to highlight underrated dark horses and overhyped names.', 'compara o Top 15 oficial do UFC (votado pela imprensa) com a posição matemática no WHR da mesma categoria, revelando quem está subestimado (Dark Horse) ou inflado pelo hype.')}</p></details>`);
   $('#dv').value = S.div; $('#md').value = S.mode;
   const draw = () => {
-    const p4 = S.div === 'P4P', dv = p4 ? 'ALL' : S.div, E = getE('ALL'), v = holdoutAll(P), hist = S.mode === 'hist', off = S.mode === 'off';
+    /* Rankings é a ÚNICA tela exploratória: passa S.P explicitamente e cai
+       no cache exploratório, sem tocar o canônico público. */
+    const p4 = S.div === 'P4P', dv = p4 ? 'ALL' : S.div, E = getE('ALL', P), v = holdoutAll(P), hist = S.mode === 'hist', off = S.mode === 'off';
     const cut = P.act ? new Date(Date.now() - P.act * YR).toISOString().slice(0, 10) : '', DM = dm();
     if (off) {
       if (!S.urk || !S.urk.divisions) { $('#cal').textContent = ''; $('#rk').innerHTML = `<p class="empty">${T('Loading official UFC rankings…', 'Carregando ranking oficial do UFC…')}</p>`; $('#tn8').innerHTML = ''; return; }
@@ -51,7 +53,7 @@ export function vRank() {
     /* na divisão: elegibilidade estrita (All-Time: >=4 lutas ou >=30m e >=50% da carreira em D; Atual: no Roster UFC + 18m em D ou ranqueado oficialmente em D) */
     const inDiv = x => isDivElig(x.id, dv, hist, x.n) && (hist || !S.ros || isOnRoster(x.id));
     const valOf = x => hist ? (dv === 'ALL' ? x.hs : divHs(x, dv)) : (x.cur - physDecay(x.id).pen);
-    let r = (p4 ? p4p(hist) : E.rows.filter(x => x.n >= P.min && (hist || !cut || x.last >= cut) && inDiv(x)).map(x => ({...x, v: valOf(x)}))).sort((a, b) => b.v - a.v).slice(0, 150);
+    let r = (p4 ? p4p(hist, P) : E.rows.filter(x => x.n >= P.min && (hist || !cut || x.last >= cut) && inDiv(x)).map(x => ({...x, v: valOf(x)}))).sort((a, b) => b.v - a.v).slice(0, 150);
     /* O campeão oficial é sempre o último a ser batido: no WHR Atual da
        divisão ele fica fixo no topo, mesmo que a nota de outro seja maior
        (a posição WHR pura dele aparece no card). Histórico e P4P não mudam. */
@@ -82,7 +84,7 @@ export function vRank() {
       rows: r.map((x, i) => [i + 1, S.F.get(x.id)?.name || x.id, x.w, x.l, x.d, x.last, Math.round(x.v)])}));
     $('#rk').innerHTML = r.length ? r.map((x, i) => `<a class="card rk" href="#/fighter/${x.id}"><span class="ring"><span>${x.champ ? '👑' : i + 1}</span></span><span class="nm">${S.me.fav[x.id] ? '★ ' : ''}${esc(S.F.get(x.id)?.name || x.id)} <button type="button" class="peek-btn" data-peek="${x.id}" title="${T('Quick peek', 'Inspeção rápida')}">◉</button><small>${x.champ ? T('Official champion', 'Campeão oficial') + (x.whrPos ? ` · WHR #${x.whrPos}` : '') + ' · ' : ''}${x.w}-${x.l}-${x.d} UFC, ${T('last fight', 'última luta')} ${fmt(x.last)}${dline(x)}</small><i class="mb"><b style="width:${hi === lo ? 100 : (x.v - lo) / (hi - lo) * 100}%"></b></i></span><span class="rt">${p4 ? x.v.toFixed(2) + 'σ' : Math.round(x.v)}<small>${p4 ? esc(x.div) : hist ? `${T('peak rating', 'nota máxima')} ${Math.round(x.pk)} ${T('in', 'em')} ${x.pkd.slice(0, 4)}${x.cq + x.df ? `<br>${T('belt', 'cinturão')}: ${x.cq} ${T('won', 'conq.')}, ${x.df} ${T('def.', 'def.')}` : ''}` : `${T('peak', 'pico')} ${Math.round(x.pk)}`}</small></span></a>`).join('') : empty();
     $('#tn8').innerHTML = r.length >= 8 ? `<button id="t8" style="margin-top:.4rem">${T('Simulate an 8-fighter tournament (top 8 of this list)', 'Simular um torneio de 8 (top 8 desta lista)')}</button><div id="t8o"></div>` : '';
-    const bt = $('#t8'); if (bt) bt.onclick = () => runT(r.slice(0, 8).map(x => x.id), 'ALL', hist);
+    const bt = $('#t8'); if (bt) bt.onclick = () => runT(r.slice(0, 8).map(x => x.id), 'ALL', hist, P);
   };
   $('#dv').onchange = e => { S.div = e.target.value; draw(); };
   $('#md').onchange = e => { S.mode = e.target.value; draw(); };
@@ -93,7 +95,7 @@ export function vRank() {
     clearTimeout(tm); tm = setTimeout(draw, 400);
   });
   $('#rstP').onclick = () => {
-    Object.assign(P, {vol: 80, fin: 1, title: .25, tw: 1, min: 1, act: 2});
+    Object.assign(P, {...CANONICAL_PARAMS});
     try { localStorage.sumulaP4 = JSON.stringify(P); } catch {}
     document.querySelectorAll('input[data-p]').forEach(i => { i.value = P[i.dataset.p]; });
     draw();

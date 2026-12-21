@@ -1,7 +1,7 @@
 /* js/views/lab.js — Fase 2 (ES Modules). Tela Lab. */
 import { $, M, NRM, S, T, YR, esc, fmt, mid, num } from '../state.js';
-import { featOf, hasStats, sigLanded } from '../data.js';
-import { ALT_RE, BONUS_USD, FN, NONSTD, STD, TECHK, bonusRows, cls, ctryName, evCountry, evLocs, fightHome, fmapAll, getE, holdout, lab, linealData, mins, pc, pre, scope, scoreHtml, sg, slopeCal, techData, techName, topOf } from '../models.js';
+import { featOf, fetchJson, hasStats, sigLanded } from '../data.js';
+import { ALT_RE, BLEND_WEIGHTS, BONUS_USD, CANONICAL_PARAMS, FN, NONSTD, STD, TECHK, bonusRows, cls, ctryName, evCountry, evLocs, fightHome, fmapAll, getE, lab, linealData, mins, pc, pre, scoreHtml, sg, slopeCal, techData, techName, topOf } from '../models.js';
 import { jchip } from '../ui.js';
 import { XEXP } from '../export.js';
 
@@ -14,32 +14,80 @@ export const zbn = (o, n, r) => n && r > 0 && r < 1 ? (o - n * r) / Math.sqrt(n 
 
 export const zt = z => `<span class="${Math.abs(z) > 3.3 ? 'dn' : 'mu'}">${z > 0 ? '+' : ''}${z.toFixed(1)}</span>`;
 
+/* Shrinkage dos juízes: mesma fórmula do extras.py (K=40 cartões fantasmas
+   na taxa da liga), mas recalculada aqui porque a orientação dos placares
+   em detail não é consistente com a/b (a taxa de "dissidência" do
+   judges.json, ~60%, é incompatível com a definição: só há dissidência em
+   decisão dividida). A dissidência é identificada pela direção minoritária
+   dos cartões na luta, sem presumir ordem a/b. Árbitros e academias usam
+   diretamente os agregados do extras.py (judges.json/camps.json) quando
+   carregados; sem eles, caem no cálculo local antigo. */
+export const JUDGE_SHRINK_K = 40;
+export const shrunkRate = (dis, n, league, K = JUDGE_SHRINK_K) => (dis + K * league) / (n + K);
+
+export async function ensureLabExtras() {
+  if (S.judgesX === undefined || S.campsX === undefined) {
+    const [j, c] = await Promise.all([
+      S.judgesX === undefined ? fetchJson('judges') : S.judgesX,
+      S.campsX === undefined ? fetchJson('camps') : S.campsX
+    ]);
+    S.judgesX = j || null; S.campsX = c || null;
+  }
+  return {judges: S.judgesX, camps: S.campsX};
+}
+
 export function judgesPanel() {
-  const D = S.dd, order = (D && D.model && D.model.judge_order) || 'listed', RE = /([^\d,.;:]+?)\s*(\d{2})\s*-\s*(\d{2})/g, J = new Map();
-  let lsp = 0, lspd = 0;
+  const D = S.dd, RE = /([^\d,.;:]+?)\s*(\d{2})\s*-\s*(\d{2})/g, J = new Map();
+  let totCards = 0, totDis = 0, lsp = 0, lspd = 0;
   for (const f of S.fg) {
     if (!/decision/i.test(f.method || '') || (f.res !== 'a' && f.res !== 'b') || !f.detail) continue;
-    const split = /split|majority/i.test(f.method), d = D && D.fights ? D.fights[f.id] : null, cards = []; RE.lastIndex = 0; let m;
+    const split = /split/i.test(f.method), d = D && D.fights ? D.fights[f.id] : null, cards = []; RE.lastIndex = 0; let m;
     while ((m = RE.exec(f.detail))) { const n = m[1].replace(/^[\s.,;:]+|[\s.,;:]+$/g, ''), x = +m[2], y = +m[3]; if (n && x >= 20 && x <= 50 && y >= 20 && y <= 50 && Math.abs(x - y) <= 5) cards.push([n, x, y]); }
     if (cards.length < 2) continue;
+    /* Direção majoritária dos cartões = lado do vencedor oficial. Cartão na
+       direção oposta é dissidência (só existe em dividida); cartão empatado
+       (majoritária) não é dissidência nem apoio. */
+    const dir = Math.sign(cards.reduce((s2, [, x, y]) => s2 + Math.sign(y - x), 0));
     for (const [n, x, y] of cards) {
-      const w = order === 'winner_first' ? x : f.res === 'a' ? x : y, l = order === 'winner_first' ? y : f.res === 'a' ? y : x, ok = w > l, against = w < l;
-      let j = J.get(n); if (!j) J.set(n, j = {n: 0, sp: 0, spd: 0, r3: 0, r3f: 0, mc: 0, ma: 0});
-      j.n++; if (split) { j.sp++; lsp++; if (against) { j.spd++; lspd++; } }
-      if (d) { if (w !== l) { j.mc++; if (ok === (d[0] >= .5)) j.ma++; } if (d[1] === 3) { j.r3++; if (ok) j.r3f++; } }
+      const sd = Math.sign(y - x), dissent = dir !== 0 && sd === -dir, sided = dir !== 0 && sd === dir;
+      let j = J.get(n); if (!j) J.set(n, j = {n: 0, dis: 0, sp: 0, spd: 0, r3: 0, r3f: 0, mc: 0, ma: 0});
+      j.n++; totCards++; if (dissent) { j.dis++; totDis++; }
+      if (split) { j.sp++; lsp++; if (dissent) { j.spd++; lspd++; } }
+      if (d) {
+        if (sd !== 0) { j.mc++; if (sided === (d[0] >= .5)) j.ma++; }
+        if (d[1] === 3) { j.r3++; if (sided) j.r3f++; }
+      }
     }
   }
-  const all = [...J].filter(([, j]) => j.n >= 25).sort((a, b) => b[1].spd / (b[1].sp || 1) - a[1].spd / (a[1].sp || 1)), rows = all.slice(0, 25), r0 = lsp ? lspd / lsp : 1 / 3;
-  XEXP.reg('lab:judges', () => ({kind: 'table', title: T('Judge audit: robbery & dissent index', 'Auditoria de juízes: índice de roubo e dissidência'), file: 'auditoria-juizes', sub: T('Dissent = gave the win to the official loser in a split decision', 'Dissidência = deu a vitória ao perdedor oficial numa decisão dividida') + ` · ${T('league', 'liga')} ${pc(r0)}`,
-    cols: [T('Judge', 'Juiz'), T('Decisions', 'Decisões'), T('Split decisions', 'Decisões divididas'), T('Dissents', 'Dissidências'), T('Dissent rate', 'Taxa de dissidência'), 'z', T('Possible robberies judged', 'Possíveis roubos julgados'), T('Sided with official winner', 'A favor do vencedor oficial'), T('Agrees with model', 'Concorda com o modelo')],
-    rows: all.map(([n, j]) => [n, j.n, j.sp, j.spd, j.sp ? pc(j.spd / j.sp) : '—', j.sp >= 10 ? zbn(j.spd, j.sp, r0).toFixed(1) : '—', j.r3, j.r3f, j.mc ? pc(j.ma / j.mc) : '—'])}));
+  const league = totCards ? totDis / totCards : 0, r0 = lsp ? lspd / lsp : 1 / 3;
+  const all = [...J].filter(([, j]) => j.n >= 25)
+    .map(([n, j]) => [n, {...j, rs: shrunkRate(j.dis, j.n, league)}])
+    .sort((a, b) => b[1].rs - a[1].rs), rows = all.slice(0, 25);
+  XEXP.reg('lab:judges', () => ({kind: 'table', title: T('Judge audit: robbery & dissent index', 'Auditoria de juízes: índice de roubo e dissidência'), file: 'auditoria-juizes', sub: T(`Dissent = minority card in a split decision, shrunk toward the league rate ${pc(league)} with K=${JUDGE_SHRINK_K}`, `Dissidência = cartão minoritário em decisão dividida, encolhida para a taxa da liga ${pc(league)} com K=${JUDGE_SHRINK_K}`),
+    cols: [T('Judge', 'Juiz'), T('Decision cards', 'Cartões de decisão'), T('Dissents', 'Dissidências'), T('Dissent (shrunk)', 'Dissidência (ajustada)'), T('Split decisions', 'Decisões divididas'), T('Dissents in splits', 'Dissidências em divididas'), 'z', T('Possible robberies judged', 'Possíveis roubos julgados'), T('Sided with official winner', 'A favor do vencedor oficial'), T('Agrees with model', 'Concorda com o modelo')],
+    rows: all.map(([n, j]) => [n, j.n, j.dis, pc(j.rs), j.sp, j.spd, j.sp >= 10 ? zbn(j.spd, j.sp, r0).toFixed(1) : '—', j.r3, j.r3f, j.mc ? pc(j.ma / j.mc) : '—'])}));
   return `<h2>${T('Judge audit: robbery & dissent index', 'Auditoria de juízes: índice de roubo e dissidência')}<span class="xbar" data-xk="lab:judges"></span></h2><div class="card" style="padding:.6rem 1.1rem;overflow-x:auto">
-  ${rows.length ? `<div class="tb hd" style="min-width:34rem;grid-template-columns:1.5fr .6fr 1.2fr 1.2fr 1fr"><span>${T('Judge', 'Juiz')}</span><span>${T('Decisions', 'Decisões')}</span><span>${T('Dissent in split decisions', 'Dissidência em divididas')}</span><span>${T('Sided with official winner in possible robberies', 'A favor do vencedor oficial em possíveis roubos')}</span><span>${T('Agrees with model', 'Concorda com o modelo')}</span></div>
-  ${rows.map(([n, j]) => `<div class="tb" style="min-width:34rem;grid-template-columns:1.5fr .6fr 1.2fr 1.2fr 1fr"><span>${esc(n)}</span><span>${j.n}</span><span>${j.sp ? `${j.spd}/${j.sp} (${pc(j.spd / j.sp)}) ${j.sp >= 10 ? zt(zbn(j.spd, j.sp, r0)) : ''}` : '—'}</span><span>${j.r3 ? `${j.r3f}/${j.r3}` : '—'}</span><span>${j.mc ? pc(j.ma / j.mc) : '—'}</span></div>`).join('')}` : `<p class="mu">${T('No judge with 25+ decisions parsed yet.', 'Nenhum juiz com 25+ decisões lidas ainda.')}</p>`}
-  <p class="mu sm">${T(`In a 2–1 split one judge dissents by definition, so the league rate is ${pc(r0)}; z compares each judge with it. “Possible robbery” = the stats model gave the official winner under 15%. Patterns are hypotheses, not accusations.`, `Numa decisão dividida um juiz dissente por definição, então a taxa da liga é ${pc(r0)}; o z compara cada juiz com ela. “Possível roubo” = o modelo de estatísticas deu ao vencedor oficial menos de 15%. Os padrões são hipóteses, não acusações.`)}${S.dd ? '' : ' ' + T('(decisions.json missing: the last two columns stay empty)', '(decisions.json ausente: as duas últimas colunas ficam vazias)')}</p></div>`;
+  ${rows.length ? `<div class="tb hd" style="min-width:36rem;grid-template-columns:1.5fr .6fr 1.2fr 1.2fr 1.2fr 1fr"><span>${T('Judge', 'Juiz')}</span><span>${T('Cards', 'Cartões')}</span><span>${T('Dissent (shrunk)', 'Dissidência (ajustada)')}</span><span>${T('Dissent in split decisions', 'Dissidência em divididas')}</span><span>${T('Sided with official winner in possible robberies', 'A favor do vencedor oficial em possíveis roubos')}</span><span>${T('Agrees with model', 'Concorda com o modelo')}</span></div>
+  ${rows.map(([n, j]) => `<div class="tb" style="min-width:36rem;grid-template-columns:1.5fr .6fr 1.2fr 1.2fr 1.2fr 1fr"><span>${esc(n)}</span><span>${j.n}</span><span>${pc(j.rs)} <span class="mu sm">(${j.dis}/${j.n})</span></span><span>${j.sp ? `${j.spd}/${j.sp} (${pc(j.spd / j.sp)}) ${j.sp >= 10 ? zt(zbn(j.spd, j.sp, r0)) : ''}` : '—'}</span><span>${j.r3 ? `${j.r3f}/${j.r3}` : '—'}</span><span>${j.mc ? pc(j.ma / j.mc) : '—'}</span></div>`).join('')}` : `<p class="mu">${T('No judge with 25+ decision cards parsed yet.', 'Nenhum juiz com 25+ cartões de decisão lidos ainda.')}</p>`}
+  <p class="mu sm">${T(`Dissent only exists in a split decision (the minority card); the league rate over all decision cards is ${pc(league)}, and each judge is shrunk toward it with K=${JUDGE_SHRINK_K} phantom cards (same shrinkage as extras.py), so small samples do not top the list. In splits the league rate is ${pc(r0)} by construction; z compares each judge with it. “Possible robbery” = the stats model gave the official winner under 15%. Patterns are hypotheses, not accusations.`, `Dissidência só existe em decisão dividida (o cartão minoritário); a taxa da liga sobre todos os cartões de decisão é ${pc(league)}, e cada juiz é encolhido para ela com K=${JUDGE_SHRINK_K} cartões fantasmas (mesmo encolhimento do extras.py), para amostra pequena não liderar a lista. Nas divididas a taxa da liga é ${pc(r0)} por construção; o z compara cada juiz com ela. “Possível roubo” = o modelo de estatísticas deu ao vencedor oficial menos de 15%. Os padrões são hipóteses, não acusações.`)}${S.dd ? '' : ' ' + T('(decisions.json missing: the last two columns stay empty)', '(decisions.json ausente: as duas últimas colunas ficam vazias)')}</p></div>`;
 }
 
 export function refsPanel() {
+  const X = S.judgesX;
+  if (X && X.refs && Object.keys(X.refs).length) {
+    const L = X.league || {};
+    const all = Object.entries(X.refs).filter(([, r]) => r.n >= 30)
+      .sort((a, b) => Math.abs(b[1].finz ?? 0) - Math.abs(a[1].finz ?? 0)), rows = all.slice(0, 25);
+    const zc = z => z == null ? '<span class="mu">—</span>' : `<span class="${Math.abs(z) > 3.3 ? 'dn' : 'mu'}">${z > 0 ? '+' : ''}${z.toFixed(1)}</span>`;
+    XEXP.reg('lab:refs', () => ({kind: 'table', title: T('Central referee profile', 'Perfil dos árbitros centrais'), file: 'perfil-arbitros', sub: T('Finish rate vs model expectation (extras.py): fighters, rating gap, title and era accounted for', 'Taxa de finalização vs esperado do modelo (extras.py): lutadores, diferença de nota, cinturão e era descontados'),
+      cols: [T('Referee', 'Árbitro'), T('Fights', 'Lutas'), T('Finish (real)', 'Finaliz. (real)'), T('Finish (expected)', 'Finaliz. (esperado)'), 'z fin', 'z KO', 'z SUB', T('Stoppage timing z', 'z hora da parada'), T('TKO stoppages', 'Paradas TKO')],
+      rows: all.map(([n, r]) => [n, r.n, pc(r.fin), pc(r.fine), r.finz?.toFixed(1) ?? '—', r.koz?.toFixed(1) ?? '—', r.subz?.toFixed(1) ?? '—', r.sz?.toFixed(1) ?? '—', r.sn])}));
+    if (S.refSel) setTimeout(() => { const el = document.querySelector('.ref-sel'); if (el && el.scrollIntoView) el.scrollIntoView({block: 'center'}); }, 120);
+    return `<h2>${T('Central referee profile', 'Perfil dos árbitros centrais')}<span class="xbar" data-xk="lab:refs"></span></h2><div class="card" style="padding:.6rem 1.1rem;overflow-x:auto">
+    <div class="tb hd" style="min-width:38rem;grid-template-columns:1.5fr .6fr 1.4fr .7fr .7fr 1.3fr"><span>${T('Referee', 'Árbitro')}</span><span>${T('Fights', 'Lutas')}</span><span>${T('Finish: real / expected', 'Finaliz.: real / esperado')}</span><span>z KO</span><span>z SUB</span><span>${T('Stoppage timing', 'Hora da parada')}</span></div>
+    ${rows.map(([n, r]) => `<div class="tb${S.refSel === n ? ' ref-sel' : ''}" style="min-width:38rem;grid-template-columns:1.5fr .6fr 1.4fr .7fr .7fr 1.3fr${S.refSel === n ? ';outline:1px solid var(--gd)' : ''}"><span>${esc(n)}</span><span>${r.n}</span><span>${pc(r.fin)} / ${pc(r.fine)} ${zc(r.finz)}</span><span>${zc(r.koz)}</span><span>${zc(r.subz)}</span><span>${r.sz == null ? '<span class="mu">—</span>' : `${r.sz < -3.3 ? T('early', 'precoce') : r.sz > 3.3 ? T('late', 'tardia') : ''} ${zc(r.sz)} <span class="mu sm">(${r.sn})</span>`}</span></div>`).join('')}
+    <p class="mu sm">${T(`Expected values come from the extras.py model (each fight’s finishing tendency, rating gap, title, era), so a referee is not blamed for refereeing finishers; league finish rate ${L.fin != null ? pc(L.fin) : '—'}. Only |z| above 3.3 is flagged: with dozens of referees, values near 2 appear by chance. Stoppage timing compares strikes absorbed before a TKO stoppage with other stoppages in the same round — a proxy, since fighter style also matters.`, `Os valores esperados vêm do modelo do extras.py (tendência a finalizar de cada luta, diferença de nota, cinturão, era), então um árbitro não é culpado por apitar finalizadores; taxa de finalização da liga ${L.fin != null ? pc(L.fin) : '—'}. Só |z| acima de 3,3 é sinalizado: com dezenas de árbitros, valores perto de 2 aparecem por acaso. A hora da parada compara golpes absorvidos antes de uma parada por TKO com outras paradas no mesmo round — uma aproximação, pois o estilo dos lutadores também pesa.`)}</p></div>`;
+  }
   const R = new Map(); let ab = 0, abn = 0;
   for (const f of S.fg) {
     if (!f.ref || f.res === 'nc') continue;
@@ -48,17 +96,30 @@ export function refsPanel() {
     if (k === 'KO' && (f.res === 'a' || f.res === 'b') && hasStats(f)) { const v = sigLanded(f, f.res); r.ab += v; r.abn++; ab += v; abn++; }
   }
   const lg = abn ? ab / abn : 0, all = [...R].filter(([, r]) => r.n >= 40).sort((a, b) => b[1].n - a[1].n), rows = all.slice(0, 25);
-  XEXP.reg('lab:refs', () => ({kind: 'table', title: T('Central referee profile', 'Perfil dos árbitros centrais'), file: 'perfil-arbitros', sub: T(`League average: ${lg.toFixed(0)} significant strikes before a KO/TKO stoppage`, `Média da liga: ${lg.toFixed(0)} golpes significativos antes da parada por KO/TKO`),
+  XEXP.reg('lab:refs', () => ({kind: 'table', title: T('Central referee profile', 'Perfil dos árbitros centrais'), file: 'perfil-arbitros', sub: T(`League average: ${lg.toFixed(0)} significant strikes before a KO/TKO stoppage (local fallback: judges.json not loaded)`, `Média da liga: ${lg.toFixed(0)} golpes significativos antes da parada por KO/TKO (fallback local: judges.json não carregado)`),
     cols: [T('Referee', 'Árbitro'), T('Fights', 'Lutas'), 'KO/TKO', 'SUB', 'DEC', T('Strikes absorbed (mean)', 'Golpes absorvidos (média)'), T('KO/TKO fights with stats', 'KO/TKO com estatística')],
     rows: all.map(([n, r]) => [n, r.n, pc(r.KO / r.n), pc(r.SUB / r.n), pc(r.DEC / r.n), r.abn ? (r.ab / r.abn).toFixed(1) : '—', r.abn])}));
   if (S.refSel) setTimeout(() => { const el = document.querySelector('.ref-sel'); if (el && el.scrollIntoView) el.scrollIntoView({block: 'center'}); }, 120);
   return `<h2>${T('Central referee profile', 'Perfil dos árbitros centrais')}<span class="xbar" data-xk="lab:refs"></span></h2><div class="card" style="padding:.6rem 1.1rem;overflow-x:auto">
   ${rows.length ? `<div class="tb hd" style="min-width:36rem;grid-template-columns:1.5fr .6fr .7fr .7fr .7fr 1.5fr"><span>${T('Referee', 'Árbitro')}</span><span>${T('Fights', 'Lutas')}</span><span>KO/TKO</span><span>SUB</span><span>DEC</span><span>${T('Strikes absorbed before a KO/TKO stoppage', 'Golpes absorvidos antes da parada por KO/TKO')}</span></div>
   ${rows.map(([n, r]) => `<div class="tb${S.refSel === n ? ' ref-sel' : ''}" style="min-width:36rem;grid-template-columns:1.5fr .6fr .7fr .7fr .7fr 1.5fr${S.refSel === n ? ';outline:1px solid var(--gd)' : ''}"><span>${esc(n)}</span><span>${r.n}</span><span>${pc(r.KO / r.n)}</span><span>${pc(r.SUB / r.n)}</span><span>${pc(r.DEC / r.n)}</span><span>${r.abn >= 5 ? `${(r.ab / r.abn).toFixed(0)} <span class="mu sm">(${r.ab / r.abn - lg >= 0 ? '+' : ''}${(r.ab / r.abn - lg).toFixed(0)} ${T('vs league', 'vs liga')}, n=${r.abn})</span>` : '—'}</span></div>`).join('')}` : `<p class="mu">${T('No referee with 40+ fights on record yet.', 'Nenhum árbitro com 40+ lutas registradas ainda.')}</p>`}
-  <p class="mu sm">${T(`League average: ${lg.toFixed(0)} significant strikes landed by the winner before the stoppage. Low = stops early, high = lets it run. Fighter style also matters, so this is a clue, not a verdict.`, `Média da liga: ${lg.toFixed(0)} golpes significativos acertados pelo vencedor antes da parada. Baixo = para cedo, alto = deixa rolar. O estilo dos lutadores também pesa, então é uma pista, não um veredito.`)}</p></div>`;
+  <p class="mu sm">${T(`League average: ${lg.toFixed(0)} significant strikes landed by the winner before the stoppage. Low = stops early, high = lets it run. Fighter style also matters, so this is a clue, not a verdict. (Local fallback: the model-adjusted extras.py version loads with judges.json.)`, `Média da liga: ${lg.toFixed(0)} golpes significativos acertados pelo vencedor antes da parada. Baixo = para cedo, alto = deixa rolar. O estilo dos lutadores também pesa, então é uma pista, não um veredito. (Fallback local: a versão ajustada pelo modelo do extras.py carrega com o judges.json.)`)}</p></div>`;
 }
 
 export function campsPanel() {
+  const C = S.campsX;
+  if (C && C.teams && Object.keys(C.teams).length) {
+    const all = Object.values(C.teams).filter(t => t.nf >= 4 && t.elo != null).sort((a, b) => b.elo - a.elo), rows = all.slice(0, 30);
+    const nm_ = id => (S.F.get(id) || {}).name || id;
+    XEXP.reg('lab:camps', () => ({kind: 'table', title: T('Gym ranking (camps)', 'Ranking de academias (camps)'), file: 'ranking-academias', sub: T('Mean Elo of active fighters · first-3-fights and career wins vs expectation (extras.py) · current gym applied to the whole career (retrospective)', 'Elo médio dos ativos · vitórias nas 3 primeiras lutas e na carreira vs esperado (extras.py) · academia atual aplicada à carreira inteira (retrospectivo)'),
+      cols: [T('Gym', 'Academia'), T('Fighters', 'Lutadores'), T('Active', 'Ativos'), T('Mean Elo (active)', 'Elo médio (ativos)'), T('First 3 vs expected (pp)', '3 primeiras vs esperado (pp)'), '±', 'n', T('Career vs expected (pp)', 'Carreira vs esperado (pp)'), '±', T('Title wins', 'Vitórias de cinturão'), T('Champions', 'Campeões')],
+      rows: all.map(t => [t.name, t.nf, t.act, t.elo == null ? '—' : Math.round(t.elo), t.dw ?? '—', t.ds ?? '—', t.dn, t.aw ?? '—', t.as ?? '—', t.tw, t.ch])}));
+    return `<h2>${T('Gym ranking (camps)', 'Ranking de academias (camps)')}<span class="xbar" data-xk="lab:camps"></span></h2><div class="card" style="padding:.6rem 1.1rem;overflow-x:auto">
+    ${rows.length ? `<div class="tb hd" style="min-width:40rem;grid-template-columns:1.8fr .7fr .9fr 1.3fr 1.3fr .8fr"><span>${T('Gym', 'Academia')}</span><span>${T('Fighters', 'Lutadores')}</span><span>${T('Mean Elo (active)', 'Elo médio (ativos)')}</span><span>${T('First 3 fights vs expected', '3 primeiras lutas vs esperado')}</span><span>${T('Career vs expected', 'Carreira vs esperado')}</span><span>${T('Title wins', 'Vit. de cinturão')}</span></div>
+    ${rows.map(t => { const cell = (v, ci, n) => v == null ? '—' : `<span class="${ci != null && Math.abs(v) > ci ? (v > 0 ? 'up' : 'dn') : 'mu'}">${v > 0 ? '+' : ''}${v.toFixed(1)} pp</span> <span class="mu sm">±${ci?.toFixed(1) ?? '—'}${n ? ` (${n})` : ''}</span>`;
+      return `<div class="tb" style="min-width:40rem;grid-template-columns:1.8fr .7fr .9fr 1.3fr 1.3fr .8fr"><span>${esc(t.name)}<br><span class="mu sm">${(t.top || []).map(i => esc(nm_(i))).join(', ')}</span></span><span>${t.act}/${t.nf}</span><span>${Math.round(t.elo)}</span><span>${cell(t.dw, t.ds, t.dn)}</span><span>${cell(t.aw, t.as, 0)}</span><span>${t.tw}</span></div>`; }).join('')}` : `<p class="mu">${T('No gym with 4+ rated fighters yet (the gym comes from ESPN).', 'Nenhuma academia com 4+ lutadores avaliados ainda (a academia vem da ESPN).')}</p>`}
+    <p class="mu sm">${T(`Coverage: ${C.coverage?.[0] ?? '—'} of ${C.coverage?.[1] ?? '—'} fighters have a gym on record (ESPN; aggregates from extras.py). Retrospective leakage warning: the gym is the CURRENT one, applied to the whole career — a fighter who changed camps credits every past fight to today's gym, so this describes association, not a causal camp effect at the time. “First 3 vs expected” is the cleaner signal (the rating had not learned the fighter yet); in later fights the gap tends to vanish. Small gyms are noisy: read the ± and the n.`, `Cobertura: ${C.coverage?.[0] ?? '—'} de ${C.coverage?.[1] ?? '—'} lutadores têm academia registrada (ESPN; agregados do extras.py). Aviso de vazamento retrospectivo: a academia é a ATUAL, aplicada à carreira inteira — quem trocou de academia credita todas as lutas passadas à academia de hoje, então isto descreve associação, não efeito causal da academia na época. “3 primeiras vs esperado” é o sinal mais limpo (a nota ainda não tinha aprendido o lutador); nas lutas seguintes a diferença tende a sumir. Academias pequenas são ruidosas: leia o ± e o n.`)}</p></div>`;
+  }
   const E = getE('ALL'), cut = new Date(Date.now() - 3 * YR).toISOString().slice(0, 10), g = new Map(), tm = id => { const p = S.F.get(id); return p && p.team ? normTeam(p.team) : null; };
   for (const p of S.F.values()) {
     const t = p.team ? normTeam(p.team) : null, r = E.RM.get(p.id); if (!t || !r) continue;
@@ -72,13 +133,13 @@ export function campsPanel() {
     for (const [id, y, pe] of [[r.ix, r.y, p], [r.iy, 1 - r.y, 1 - p]]) { const t = tm(id), x = t && g.get(t); if (x) { x.fn++; x.res += y - pe; x.v += pe * (1 - pe); } }
   }
   const all = [...g.values()].filter(x => x.n >= 4).sort((a, b) => (b.act ? b.sum / b.act : 0) - (a.act ? a.sum / a.act : 0)), rows = all.slice(0, 30), tot = [...S.F.values()].filter(p => p.team).length;
-  XEXP.reg('lab:camps', () => ({kind: 'table', title: T('Gym ranking (camps)', 'Ranking de academias (camps)'), file: 'ranking-academias', sub: T('Mean current WHR of active fighters · wins vs pre-fight Elo expectation', 'Nota WHR média dos ativos · vitórias vs expectativa do Elo pré-luta'),
+  XEXP.reg('lab:camps', () => ({kind: 'table', title: T('Gym ranking (camps)', 'Ranking de academias (camps)'), file: 'ranking-academias', sub: T('Mean current WHR of active fighters · wins vs pre-fight Elo expectation (local fallback: camps.json not loaded) · current gym applied to the whole career (retrospective)', 'Nota WHR média dos ativos · vitórias vs expectativa do Elo pré-luta (fallback local: camps.json não carregado) · academia atual aplicada à carreira inteira (retrospectivo)'),
     cols: [T('Gym', 'Academia'), T('Rated fighters', 'Lutadores avaliados'), T('Active', 'Ativos'), T('Mean WHR (active)', 'WHR médio (ativos)'), T('Wins vs expected (pp)', 'Vitórias vs esperado (pp)'), '±', T('Title wins', 'Vitórias de cinturão')],
     rows: all.map(x => [[...x.names].sort((a, b) => b[1] - a[1])[0][0], x.n, x.act, x.act ? Math.round(x.sum / x.act) : '—', x.fn ? (100 * x.res / x.fn).toFixed(1) : '—', x.fn ? (196 * Math.sqrt(x.v) / x.fn).toFixed(1) : '—', x.tw])}));
   return `<h2>${T('Gym ranking (camps)', 'Ranking de academias (camps)')}<span class="xbar" data-xk="lab:camps"></span></h2><div class="card" style="padding:.6rem 1.1rem;overflow-x:auto">
   ${rows.length ? `<div class="tb hd" style="min-width:38rem;grid-template-columns:1.8fr .7fr .9fr 1.3fr .8fr"><span>${T('Gym', 'Academia')}</span><span>${T('Fighters', 'Lutadores')}</span><span>${T('Mean WHR (active)', 'WHR médio (ativos)')}</span><span>${T('Wins vs expected', 'Vitórias vs esperado')}</span><span>${T('Title wins', 'Vit. de cinturão')}</span></div>
   ${rows.map(x => { const nm0 = [...x.names].sort((a, b) => b[1] - a[1])[0][0], d = x.fn ? 100 * x.res / x.fn : 0, ci = x.fn ? 196 * Math.sqrt(x.v) / x.fn : 0; return `<div class="tb" style="min-width:38rem;grid-template-columns:1.8fr .7fr .9fr 1.3fr .8fr"><span>${esc(nm0)}</span><span>${x.act}/${x.n}</span><span>${x.act ? Math.round(x.sum / x.act) : '—'}</span><span class="${Math.abs(d) > ci ? (d > 0 ? 'up' : 'dn') : 'mu'}">${d > 0 ? '+' : ''}${d.toFixed(1)} pp <span class="mu sm">±${ci.toFixed(1)}</span></span><span>${x.tw}</span></div>`; }).join('')}` : `<p class="mu">${T('No gym with 4+ rated fighters yet (the gym comes from ESPN).', 'Nenhuma academia com 4+ lutadores avaliados ainda (a academia vem da ESPN).')}</p>`}
-  <p class="mu sm">${T(`${tot} fighters have a gym on record. “Wins vs expected” uses the pre-fight Elo (past only), so a gym’s fighters are mostly already rated at their level: values near zero are normal. The gym is the CURRENT one, applied to the whole career. “Active” = fought in the last 3 years.`, `${tot} lutadores têm academia registrada. “Vitórias vs esperado” usa o Elo pré-luta (só o passado), então os lutadores de uma academia já estão, em geral, avaliados no seu nível: valores perto de zero são normais. A academia é a ATUAL, aplicada à carreira inteira. “Ativo” = lutou nos últimos 3 anos.`)}</p></div>`;
+  <p class="mu sm">${T(`${tot} fighters have a gym on record. Retrospective leakage warning: the gym is the CURRENT one, applied to the whole career. “Wins vs expected” uses the pre-fight Elo (past only), so a gym’s fighters are mostly already rated at their level: values near zero are normal. “Active” = fought in the last 3 years. (Local fallback: the extras.py version loads with camps.json.)`, `${tot} lutadores têm academia registrada. Aviso de vazamento retrospectivo: a academia é a ATUAL, aplicada à carreira inteira. “Vitórias vs esperado” usa o Elo pré-luta (só o passado), então os lutadores de uma academia já estão, em geral, avaliados no seu nível: valores perto de zero são normais. “Ativo” = lutou nos últimos 3 anos. (Fallback local: a versão do extras.py carrega com o camps.json.)`)}</p></div>`;
 }
 
 export const AGE_BINS = ['&lt;26', '26–29', '30–32', '33–34', '35+'], binOf = a => a < 26 ? 0 : a < 30 ? 1 : a < 33 ? 2 : a < 35 ? 3 : 4;
@@ -275,10 +336,13 @@ export function extraLab() {
 
 export const NM = {
   'Coin flip': ['Coin flip', 'Cara ou coroa'],
-  Elo: ['Elo (updates every fight)', 'Elo (atualiza a cada luta)'],
-  WHR: ['WHR (refit every 6 months)', 'WHR (reajustado a cada 6 meses)'],
-  Stats: ['Elo + stats model', 'Elo + modelo de estatísticas'],
-  Blend: ['Blend WHR + stats', 'Combinado WHR + estatísticas']
+  Elo: ['Elo, as displayed (phys/mass adjusted)', 'Elo, como exibido (ajustado por físico/massa)'],
+  WHR: ['WHR, as displayed (uncertainty + phys/mass)', 'WHR, como exibido (incerteza + físico/massa)'],
+  Stats: ['Stats, as displayed (Elo + stats)', 'Estatísticas, como exibido (Elo + estatísticas)'],
+  Blend: ['Blend 50/50 WHR + Stats', 'Combinado 50/50 WHR + Estatísticas'],
+  Weighted: ['Weighted 60% Stats + 40% WHR (predefined)', 'Ponderado 60% Estatísticas + 40% WHR (pré-definido)'],
+  LogitBlend: ['Logit blend 50/50 (predefined)', 'Combinado em logit 50/50 (pré-definido)'],
+  Best: ['Displayed pick (pbest, preselected)', 'Escolha exibida (pbest, pré-selecionada)']
 };
 
 export function labHtml(R) {
@@ -286,31 +350,16 @@ export function labHtml(R) {
   const pts = R.bins.filter(b => b.n >= 5).map(b => [b.s / b.n, b.y / b.n, b.n]);
   const cal = `<svg viewBox="0 0 220 220" class="sp" style="height:auto;max-width:320px"><rect x="10" y="10" width="200" height="200" fill="none" stroke="var(--ln)"/><line x1="10" y1="210" x2="210" y2="10" stroke="var(--mu)" stroke-dasharray="4"/><polyline fill="none" stroke="var(--gd)" stroke-width="2" points="${pts.map(p => `${10 + p[0] * 200},${210 - p[1] * 200}`).join(' ')}" />${pts.map(p => `<circle cx="${10 + p[0] * 200}" cy="${210 - p[1] * 200}" r="${3 + Math.min(5, p[2] / 20)}" fill="var(--gd)"/>`).join('')}</svg>`;
   const co = R.mF.b.map((b, j) => ({j, b, lo: Math.exp(b - 2.81 * R.mF.se[j]), hi: Math.exp(b + 2.81 * R.mF.se[j])})).sort((x, y) => Math.abs(y.b) - Math.abs(x.b));
-  return `<p class="mu sm">${T(`Blind test: models fitted with ${R.ntr.toLocaleString('en-US')} fights up to ${fmt(R.cut)}, scored on the ${R.n.toLocaleString('en-US')} fights after it.`, `Teste cego: modelos ajustados com ${R.ntr.toLocaleString('pt-BR')} lutas até ${fmt(R.cut)} e avaliados nas ${R.n.toLocaleString('pt-BR')} lutas seguintes.`)}</p>
-  <h2>${T('Validation', 'Validação')}</h2><div class="card" style="padding:.6rem 1.1rem">${hd}${R.M.map(m => `<div class="tb${best === m.n ? ' best' : ''}"><span>${NM[m.n][S.pt ? 1 : 0]}${best === m.n ? ' ★' : ''}</span><span>${pc(m.acc)}</span><span>${m.ll.toFixed(3)}</span><span>${m.br.toFixed(3)}</span></div>`).join('')}</div>
-  <h2>${T('Calibration', 'Calibração')} (${NM[best][S.pt ? 1 : 0]})</h2><div class="card" style="padding:.8rem 1.1rem">${cal}<p class="mu sm">${T('Each dot: when the model said X%, how often did the fighter really win? On the dashed diagonal means well calibrated.', 'Cada ponto: quando o modelo disse X%, quantas vezes o lutador realmente venceu? Na diagonal tracejada significa bem calibrado.')}</p></div>
+  const loc = S.pt ? 'pt-BR' : 'en-US';
+  return `<p class="mu sm">${T(`Walk-forward backtest of the exact displayed probability: models fitted with ${R.ntr.toLocaleString(loc)} fights up to ${fmt(R.cut)}, then scored on the ${R.n.toLocaleString(loc)} established-fighter fights after it (WHR refit every 6 months, physiological decay and mass as of each fight date, uncertainty included). The displayed pick (★ ${best}) was preselected in the earlier inner period (${fmt(R.cutIn)} to ${fmt(R.cut)}, n=${R.nIn.toLocaleString(loc)}), not in the period scored here.`, `Backtest walk-forward da probabilidade exatamente como exibida: modelos ajustados com ${R.ntr.toLocaleString(loc)} lutas até ${fmt(R.cut)} e avaliados nas ${R.n.toLocaleString(loc)} lutas seguintes entre lutadores estabelecidos (WHR reajustado a cada 6 meses, decaimento fisiológico e massa na data de cada luta, incerteza incluída). A escolha exibida (★ ${best}) foi pré-selecionada no período interno anterior (${fmt(R.cutIn)} a ${fmt(R.cut)}, n=${R.nIn.toLocaleString(loc)}), não no período avaliado aqui.`)}</p>
+  <h2>${T('Validation', 'Validação')}</h2><div class="card" style="padding:.6rem 1.1rem">${hd}${R.M.map(m => `<div class="tb${m.n === 'Best' ? ' best' : ''}"><span>${NM[m.n][S.pt ? 1 : 0]}${m.n === best ? ' ★' : ''}</span><span>${pc(m.acc)}</span><span>${m.ll.toFixed(3)}</span><span>${m.br.toFixed(3)}</span></div>`).join('')}
+  <p class="mu sm">${T(`Inner period (selection only): ${R.inner.map(m => `${m.n} ${m.ll.toFixed(3)}`).join(' · ')}. The best model in the scored period was ${R.outerBest}, but that is descriptive only — switching the displayed pick to it would select on the test itself. Weighted (${Math.round(BLEND_WEIGHTS.stats * 100)}/${Math.round(BLEND_WEIGHTS.whr * 100)}) and logit-blend weights are predefined, not tuned here.`, `Período interno (só seleção): ${R.inner.map(m => `${m.n} ${m.ll.toFixed(3)}`).join(' · ')}. O melhor modelo no período avaliado foi ${R.outerBest}, mas isso é só descritivo — trocar a escolha exibida por ele seria selecionar no próprio teste. Os pesos do ponderado (${Math.round(BLEND_WEIGHTS.stats * 100)}/${Math.round(BLEND_WEIGHTS.whr * 100)}) e do combinado em logit são pré-definidos, não ajustados aqui.`)}</p>
+  <p class="mu sm">${T(`Limits, stated plainly: debutants and fighters with under 3 prior UFC fights are excluded (the displayed debut prior uses a current snapshot, which would leak the future into a historical test), so this does not validate provisional probabilities. ${R.nonstd} scored fights were outside a standard division; there mass uses the pre-fight division, while the live display uses the current division/weight. The physiological-decay curve and the assembly coefficients are provisional hypotheses, not calibrated by this backtest.`, `Limites, sem rodeio: estreantes e lutadores com menos de 3 lutas prévias no UFC ficam fora (o prior de estreia exibido usa snapshot atual, que vazaria o futuro num teste histórico), então isto não valida probabilidades provisórias. ${R.nonstd} lutas avaliadas foram fora de divisão padrão; nelas a massa usa a divisão pré-luta, enquanto a exibição ao vivo usa divisão/peso atuais. A curva de decaimento fisiológico e os coeficientes de montagem são hipóteses provisórias, não calibrados por este backtest.`)}</p></div>
+  <h2>${T('Calibration', 'Calibração')} (${NM.Best[S.pt ? 1 : 0]})</h2><div class="card" style="padding:.8rem 1.1rem">${cal}<p class="mu sm">${T('Each dot: when the displayed pick said X%, how often did the fighter really win? On the dashed diagonal means well calibrated.', 'Cada ponto: quando a escolha exibida disse X%, quantas vezes o lutador realmente venceu? Na diagonal tracejada significa bem calibrado.')}</p></div>
   <h2>${T('What really matters', 'O que realmente importa')}</h2><div class="card" style="padding:.6rem 1.1rem"><div class="tb hd"><span>${T('Variable (A − B)', 'Variável (A − B)')}</span><span>${T('Odds ratio / SD', 'Razão de chances / DP')}</span><span>${T('99.5% interval', 'Intervalo de 99,5%')}</span><span>${T('Verdict', 'Veredito')}</span></div>
   ${co.map(c => `<div class="tb"><span>${FN[c.j][S.pt ? 1 : 0]}</span><span>${Math.exp(c.b).toFixed(2)}</span><span>${c.lo.toFixed(2)} – ${c.hi.toFixed(2)}</span><span class="${c.lo > 1 ? 'up' : c.hi < 1 ? 'dn' : 'mu'}">${c.lo > 1 ? T('more helps', 'mais ajuda') : c.hi < 1 ? T('more hurts', 'mais atrapalha') : T('no evidence', 'sem evidência')}</span></div>`).join('')}</div>
-  <h2>${T('Auto-tune', 'Autoajuste')}</h2><div class="card" style="padding:.8rem 1.1rem"><button id="tb">${T('Run auto-tune', 'Rodar autoajuste')}</button><div id="tn" class="mu sm" style="margin-top:.6rem"></div></div>
+  <h2>${T('Auto-tune (disabled)', 'Autoajuste (desativado)')}</h2><div class="card" style="padding:.8rem 1.1rem"><p class="mu sm" style="margin:0">${T(`There is no auto-tune button anymore. The old one searched volatility/method weights on the same holdout used to report performance and applied the winner — that is selection on the test, so its log-loss was optimistic. Public probabilities use the fixed canonical configuration (volatility ${CANONICAL_PARAMS.vol}, method weight ${CANONICAL_PARAMS.fin}, title bonus ${CANONICAL_PARAMS.title}); the Rankings sliders remain exploration for that screen only. Any future tuning must select in an inner period and report in a later, untouched one, like the validation above.`, `Não há mais botão de autoajuste. O antigo procurava volatilidade/peso do método no mesmo holdout usado para reportar o desempenho e aplicava o vencedor — isso é seleção no próprio teste, então o log-loss dele era otimista. As probabilidades públicas usam a configuração canônica fixa (volatilidade ${CANONICAL_PARAMS.vol}, peso do método ${CANONICAL_PARAMS.fin}, bônus de cinturão ${CANONICAL_PARAMS.title}); os controles de Rankings continuam sendo exploração só daquela tela. Qualquer ajuste futuro precisa selecionar num período interno e reportar num posterior intocado, como a validação acima.`)}</p></div>
   ${extraLab()}`;
-}
-
-export function tune() {
-  const out = $('#tn'), jobs = [40, 60, 80, 110, 150].flatMap(v => [0, .5, 1].map(f => [v, f])), res = [], L = scope('ALL'), keep = {vol: S.P.vol, fin: S.P.fin};
-  let i = 0;
-  const step = () => {
-    if (!$('#tn')) return;
-    if (i >= jobs.length) {
-      Object.assign(S.P, keep); res.sort((a, b) => a.ll - b.ll); const b = res[0];
-      out.innerHTML = res.slice(0, 5).map(r => `<div class="tb${r === b ? ' best' : ''}" style="grid-template-columns:1fr 1fr 1fr"><span>${T('volatility', 'volatilidade')} ${r.v}</span><span>${T('method', 'método')} ${r.f}</span><span>log-loss ${r.ll.toFixed(4)}</span></div>`).join('') + `<button id="ap" style="margin-top:.6rem">${T('Apply the best', 'Aplicar a melhor')} (${b.v}, ${b.f})</button>`;
-      $('#ap').onclick = () => { S.P.vol = b.v; S.P.fin = b.f; try { localStorage.sumulaP4 = JSON.stringify(S.P); } catch {} S.cache.clear(); S.lab = null; vLab(); };
-      return;
-    }
-    const [v, f] = jobs[i++]; S.P.vol = v; S.P.fin = f;
-    const h = holdout(L, S.P); res.push({v, f, ll: h && h.n ? h.ll / h.n : 9});
-    out.textContent = `${i}/${jobs.length}…`; setTimeout(step, 20);
-  };
-  step();
 }
 
 export const LABSHORT = [[/validation|valida/i, () => T('Validation', 'Validação')], [/calibra/i, () => T('Calibration', 'Calibração')], [/really matters|importa/i, () => T('Variables', 'Variáveis')], [/auto-?tune|autoajuste/i, () => 'Auto-tune'],
@@ -335,36 +384,57 @@ export function labChips() {
 
 /* Fase 3 — Pilar Laboratório: Auditoria de Juízes/Árbitros. Reúne os painéis
    de juízes e árbitros do Lab com a lista de possíveis roubos (decisions). */
-export function vAudit() {
+export async function vAudit() {
+  M(`<h1>${T('Judge & referee audit', 'Auditoria de juízes e árbitros')}</h1><p class="mu">${T('Loading…', 'Carregando…')}</p>`);
+  await ensureLabExtras();
+  if (!location.hash.includes('juizes')) return;
   M(`<h1>${T('Judge & referee audit', 'Auditoria de juízes e árbitros')}</h1>${judgesPanel()}${refsPanel()}${window.XL ? window.XL() : ''}`);
 }
 
-/* Fase 3 — Pilar Laboratório: Sobre / Metodologia. Explica WHR, OPA™ e DLI e
-   publica os números reais de validação (base de 2026-12-03: 799 eventos,
-   9.021 lutas). Números fixos, verificados em 2026-12-03 — não inventar outros. */
-export function vSobre() {
-  const base = `${S.ev.length} ${T('events', 'eventos')} · ${S.fg.length.toLocaleString(S.pt ? 'pt-BR' : 'en-US')} ${T('fights', 'lutas')}`;
+/* Fase 3 — Pilar Laboratório: Sobre / Metodologia. Todos os números são
+   lidos dos dados carregados (validation.json, market.json, lab() ao vivo,
+   contagens da base) — nada de número fixo envelhecendo no texto. Se um
+   arquivo não carregar, a tabela some em vez de mostrar valor velho. */
+export async function vSobre() {
+  M(`<h1>${T('About / Methodology', 'Sobre / Metodologia')}</h1><p class="mu">${T('Loading…', 'Carregando…')}</p>`);
+  const [val, mkt] = await Promise.all([
+    S.validationX === undefined ? fetchJson('validation') : S.validationX,
+    S.marketX === undefined ? fetchJson('market') : S.marketX
+  ]);
+  S.validationX = val || null; S.marketX = mkt || null;
+  if (!location.hash.includes('sobre')) return;
+  const R = lab();
+  const loc = S.pt ? 'pt-BR' : 'en-US';
+  const nfmt = n => Number(n).toLocaleString(loc);
+  const pct = v => v == null ? '—' : (100 * v).toLocaleString(loc, {minimumFractionDigits: 2, maximumFractionDigits: 2}) + '%';
+  const num4 = v => v == null ? '—' : Number(v).toLocaleString(loc, {minimumFractionDigits: 4, maximumFractionDigits: 4});
+  const base = `${nfmt(S.ev.length)} ${T('events', 'eventos')} · ${nfmt(S.fg.length)} ${T('fights', 'lutas')} · ${nfmt(S.F.size)} ${T('fighters', 'lutadores')}${S.meta?.updated ? ` · ${T('base updated', 'base atualizada em')} ${esc(String(S.meta.updated).slice(0, 10))}` : ''}`;
   const row = (a, b, c, d) => `<div class="tb"><span>${a}</span><span>${b}</span><span>${c}</span><span>${d}</span></div>`;
+  const hd = `<div class="tb hd"><span>${T('Model', 'Modelo')}</span><span>${T('Accuracy', 'Acerto')}</span><span>Brier</span><span>Log-loss</span></div>`;
+  const ee = S.validationX?.elo_eval, me = S.marketX?.eval;
+  const labRows = R && !R.none ? R.M.map(m => row(`${NM[m.n][S.pt ? 1 : 0]}${m.n === R.best ? ' ★' : ''}`, pct(m.acc), num4(m.br), num4(m.ll))).join('') : '';
   M(`<h1>${T('About / Methodology', 'Sobre / Metodologia')}</h1>
   <p class="mu">${T('How the Súmula UFC models work, what they were validated on, and where they can go wrong.', 'Como funcionam os modelos do Súmula UFC, em que base foram validados e onde podem errar.')} · ${base}</p>
-  <h2>WHR — Whole-History Rating</h2><div class="card" style="padding:.8rem 1.1rem"><p>${T('WHR (Coulom, 2008) solves the rating of a fighter’s whole career at once, with time decay between fights, instead of updating fight by fight like Elo. It is refit every 6 months and is the base of the P4P ranking, the Home Top 5, the Ideal Fighter (Aura zone) and the Time Machine.', 'O WHR (Coulom, 2008) resolve a nota da carreira inteira de uma vez, com decaimento temporal entre as lutas, em vez de atualizar luta a luta como o Elo. É reajustado a cada 6 meses e é a base do ranking P4P, do Top 5 da home, do Lutador Ideal (zona de Aura) e da Máquina do Tempo.')}</p></div>
-  <h2>Elo</h2><div class="card" style="padding:.8rem 1.1rem"><p>${T('Every fighter starts at 1,500. K-factors by experience (38 for newcomers, 30 for intermediates, 22 for veterans) avoid inflating short runs. Method and round multipliers: 1st-round KO/TKO is worth 1.40, 2nd 1.32, 3rd 1.25; submission 1.35 / 1.28 / 1.20; unanimous decision 1.00, majority 0.90, split 0.80; disqualification 0.90. Title fights weigh 1.18. There is Bayesian shrinkage with 1,500 “pseudo-strikes” so small samples are not overestimated.', 'Todo lutador começa com 1.500. Fatores K por experiência (38 para estreantes, 30 para intermediários e 22 para veteranos) evitam inflar sequências curtas. Multiplicadores por método e round: KO/TKO no 1º round vale 1,40, no 2º 1,32 e no 3º 1,25; finalização 1,35 / 1,28 / 1,20; decisão unânime 1,00, majoritária 0,90, dividida 0,80; desqualificação 0,90. Lutas de cinturão pesam 1,18. Há encolhimento bayesiano com 1.500 “pseudo-golpes” para não superestimar amostras pequenas.')}</p></div>
+  <h2>${T('Canonical configuration', 'Configuração canônica')}</h2><div class="card" style="padding:.8rem 1.1rem"><p>${T(`Public probabilities, Lab, Simulator and Forecast always use one fixed configuration (WHR volatility ${CANONICAL_PARAMS.vol}, method weight ${CANONICAL_PARAMS.fin}, title bonus ${CANONICAL_PARAMS.title}), independent of this device. The Rankings sliders are exploration for that screen only and are saved locally; they never change a public probability.`, `Probabilidades públicas, Lab, Simulador e Forecast usam sempre uma configuração fixa (volatilidade WHR ${CANONICAL_PARAMS.vol}, peso do método ${CANONICAL_PARAMS.fin}, bônus de cinturão ${CANONICAL_PARAMS.title}), independente deste aparelho. Os controles de Rankings são exploração só daquela tela e ficam salvos localmente; eles nunca mudam uma probabilidade pública.`)}</p></div>
+  <h2>WHR — Whole-History Rating</h2><div class="card" style="padding:.8rem 1.1rem"><p>${T('WHR (Coulom, 2008) solves the rating of a fighter’s whole career at once, with time decay between fights, instead of updating fight by fight like Elo. The displayed WHR is refit in your browser from the loaded fight base (canonical configuration); it is not a frozen snapshot. The 6-month refit cadence applies only inside the Lab backtest, where each snapshot uses only fights before it. A separate pipeline snapshot (analytics.json, e.g. effective WHR in lists) is generated when the base updates and can lag the client refit by the fights since then. WHR feeds the P4P ranking, the Home Top 5, the Ideal Fighter (Aura zone) and the Time Machine.', 'O WHR (Coulom, 2008) resolve a nota da carreira inteira de uma vez, com decaimento temporal entre as lutas, em vez de atualizar luta a luta como o Elo. O WHR exibido é reajustado no seu navegador a partir da base de lutas carregada (configuração canônica); não é um snapshot congelado. A cadência de reajuste a cada 6 meses vale só dentro do backtest do Lab, onde cada snapshot usa apenas lutas anteriores a ele. Um snapshot separado do pipeline (analytics.json, ex.: WHR efetivo nas listas) é gerado quando a base atualiza e pode ficar atrás do reajuste no cliente pelas lutas desde então. O WHR alimenta o ranking P4P, o Top 5 da home, o Lutador Ideal (zona de Aura) e a Máquina do Tempo.')}</p></div>
+  <h2>Elo</h2><div class="card" style="padding:.8rem 1.1rem"><p>${T('Every fighter starts at 1,500. K-factors by experience (38 for newcomers, 30 for intermediates, 22 for veterans) avoid inflating short runs. Method and round multipliers: 1st-round KO/TKO is worth 1.40, 2nd 1.32, 3rd 1.25; submission 1.35 / 1.28 / 1.20; unanimous decision 1.00, majority 0.90, split 0.80; disqualification 0.90. Title fights weigh 1.18.', 'Todo lutador começa com 1.500. Fatores K por experiência (38 para estreantes, 30 para intermediários e 22 para veteranos) evitam inflar sequências curtas. Multiplicadores por método e round: KO/TKO no 1º round vale 1,40, no 2º 1,32 e no 3º 1,25; finalização 1,35 / 1,28 / 1,20; decisão unânime 1,00, majoritária 0,90, dividida 0,80; desqualificação 0,90. Lutas de cinturão pesam 1,18.')}</p></div>
   <h2>OPA™ — Opponent-Adjusted</h2><div class="card" style="padding:.8rem 1.1rem"><p>${T('Striking efficiency, defense, wrestling and takedown defense adjusted for the level of the opponents faced. A fighter who lands a lot against elite opposition scores higher than one who does the same against weak opposition.', 'Eficiência de trocação, defesa, wrestling e defesa de quedas ajustada pelo nível dos rivais enfrentados. Quem acerta muito contra a elite pontua mais do que quem faz o mesmo contra rivais fracos.')}</p></div>
-  <h2>DLI — Damage / Knockdown Lethality Index</h2><div class="card" style="padding:.8rem 1.1rem"><p>${T('Knockdown lethality: knockdowns per 100 significant strikes landed, with shrinkage. It also feeds the Ideal Fighter (Fists zone) and the analytic rankings of power punchers.', 'Letalidade de knockdown: knockdowns por 100 golpes significativos acertados, com encolhimento. Também alimenta o Lutador Ideal (zona dos Punhos) e os rankings analíticos de pegadores.')}</p>
-  <p class="mu sm">${T('Chin (0–100) is knockdown resistance; cardio is pace retention in rounds 3–5; physiological decay penalizes age (from 35, or 37 for light heavyweights and heavyweights) and inactivity (over 14/24 months).', 'Queixo (0–100) é resistência a nocaute/knockdown; cardio é retenção de ritmo nos rounds 3–5; o decaimento fisiológico penaliza idade (a partir dos 35, ou 37 para meio-pesados e pesados) e inatividade (acima de 14/24 meses).')}</p></div>
-  <h2>${T('Validation — Elo (8,327 fights)', 'Validação — Elo (8.327 lutas)')}</h2><div class="card" style="padding:.6rem 1.1rem"><div class="tb hd"><span>${T('Model', 'Modelo')}</span><span>${T('Accuracy', 'Acerto')}</span><span>Brier</span><span>Log-loss</span></div>${row('Elo', '56,56%', '0,2437', '0,6803')}</div>
-  <h2>${T('Validation — market comparison (6,765 fights)', 'Validação — comparação com o mercado (6.765 lutas)')}</h2><div class="card" style="padding:.6rem 1.1rem"><div class="tb hd"><span>${T('Model', 'Modelo')}</span><span>${T('Accuracy', 'Acerto')}</span><span>Brier</span><span>Log-loss</span></div>${row(T('Market', 'Mercado'), '66,42%', '0,2102', '0,6077')}${row('Elo (app)', '56,36%', '—', '—')}${row('Blend (app)', '66,31%', '0,2156', '0,6215')}</div>
-  <h2>${T('Blind test — Lab (n = 566, fitted on 3,376 fights)', 'Teste cego — Lab (n = 566, ajustado em 3.376 lutas)')}</h2><div class="card" style="padding:.6rem 1.1rem"><div class="tb hd"><span>${T('Model', 'Modelo')}</span><span>${T('Accuracy', 'Acerto')}</span><span>Log-loss</span><span>Brier</span></div>${row(T('Coin flip', 'Cara ou coroa'), '51,77%', '0,6931', '0,2500')}${row('Elo', '54,95%', '0,6849', '0,2459')}${row('WHR', '56,36%', '0,6860', '0,2449')}${row(T('Stats', 'Estatísticas'), '64,31%', '0,6363', '0,2228')}${row(T('Blend', 'Combinado'), '63,96%', '0,6415', '0,2249')}</div>
-  <p class="mu sm">${T('Validation measured on the base of December 3, 2026 (799 events, 9,021 fights). Models are validated on past data: a pattern is a hypothesis, not proof, and no model predicts a single fight with certainty. Details and calibration charts are in the Stats Lab tab.', 'Validação medida na base de 3 de dezembro de 2026 (799 eventos, 9.021 lutas). Os modelos são validados em dados passados: um padrão é uma hipótese, não uma prova, e nenhum modelo prevê uma luta isolada com certeza. Detalhes e gráficos de calibração estão na aba Lab Estatístico.')}</p>`);
+  <h2>DLI — Damage / Knockdown Lethality Index</h2><div class="card" style="padding:.8rem 1.1rem"><p>${T('DLI is knockdown lethality per significant strike, indexed to the league average (= 100): DLI 150 means knockdowns at 1.5× the league rate per significant strike landed, after Bayesian shrinkage with 1,500 “pseudo-strikes” at the league rate so small samples are not overestimated. The same 1,500 pseudo-strikes shrink kas (knockdowns suffered per 100 significant strikes absorbed), which feeds the chin index. The pseudo-strikes belong to DLI/kas, not to Elo. DLI also feeds the Ideal Fighter (Fists zone) and the analytic rankings of power punchers.', 'O DLI é a letalidade de knockdown por golpe significativo, indexada à média da liga (= 100): DLI 150 significa knockdowns a 1,5× a taxa da liga por golpe significativo acertado, após encolhimento bayesiano com 1.500 “pseudo-golpes” na taxa da liga para amostras pequenas não serem superestimadas. Os mesmos 1.500 pseudo-golpes encolhem o kas (knockdowns sofridos por 100 golpes significativos absorvidos), que alimenta o índice de queixo. Os pseudo-golpes são do DLI/kas, não do Elo. O DLI também alimenta o Lutador Ideal (zona dos Punhos) e os rankings analíticos de pegadores.')}</p>
+  <p class="mu sm">${T('Chin (0–100) is knockdown resistance; cardio is pace retention in rounds 3–5. Physiological decay is a PROVISIONAL curve penalizing age (from 35, or 37 for light heavyweights and heavyweights) and inactivity (over 14/24 months): a working hypothesis, not yet calibrated out of sample, so treat its exact points with caution.', 'Queixo (0–100) é resistência a nocaute/knockdown; cardio é retenção de ritmo nos rounds 3–5. O decaimento fisiológico é uma curva PROVISÓRIA que penaliza idade (a partir dos 35, ou 37 para meio-pesados e pesados) e inatividade (acima de 14/24 meses): uma hipótese de trabalho, ainda sem calibração fora da amostra, então trate os pontos exatos com cautela.')}</p>
+  <p class="mu sm">${T('Retrospective labels: gym (current camp applied to the whole career) and style/archetype (career-to-date attributes) describe the present snapshot, not what was known before each past fight. They are context, and are flagged wherever shown.', 'Rótulos retrospectivos: academia (camp atual aplicado à carreira inteira) e estilo/arquétipo (atributos da carreira até hoje) descrevem o retrato atual, não o que se sabia antes de cada luta passada. São contexto, e são sinalizados onde aparecem.')}</p></div>
+  ${ee ? `<h2>${T(`Validation — pre-fight Elo (${nfmt(ee.n_fights)} fights)`, `Validação — Elo pré-luta (${nfmt(ee.n_fights)} lutas)`)}</h2><div class="card" style="padding:.6rem 1.1rem">${hd}${row('Elo', pct(ee.accuracy), num4(ee.brier_score), num4(ee.log_loss))}<p class="mu sm">${T('Sequential pre-fight Elo: each fight is scored with ratings from before it (no future leakage), excluding fights between two absolute debutants.', 'Elo pré-luta sequencial: cada luta é avaliada com as notas de antes dela (sem vazamento do futuro), excluindo lutas entre dois estreantes absolutos.')}</p></div>` : ''}
+  ${me ? `<h2>${T(`Validation — market comparison (${nfmt(me.n)} fights with odds)`, `Validação — comparação com o mercado (${nfmt(me.n)} lutas com odds)`)}</h2><div class="card" style="padding:.6rem 1.1rem">${hd}${row(T('Market', 'Mercado'), pct(me.mkt?.acc), num4(me.mkt?.brier), num4(me.mkt?.ll))}${row('Elo', pct(me.elo?.acc), num4(me.elo?.brier), num4(me.elo?.ll))}${row(T('Market blend (0.65 market + 0.35 Elo)', 'Combinado de mercado (0,65 mercado + 0,35 Elo)'), pct(me.blend?.acc), num4(me.blend?.brier), num4(me.blend?.ll))}<p class="mu sm">${T('The market blend is 0.65 × market probability + 0.35 × pre-fight Elo. It is not the app Blend (50/50 WHR + Stats) shown elsewhere, and it needs odds, so it is a benchmark, not a displayed probability.', 'O combinado de mercado é 0,65 × probabilidade do mercado + 0,35 × Elo pré-luta. Não é o Combinado do app (50/50 WHR + Estatísticas) exibido nas outras telas, e ele precisa de odds, então é uma referência, não uma probabilidade exibida.')}</p></div>` : ''}
+  ${R && !R.none ? `<h2>${T(`Walk-forward backtest — Lab (n = ${nfmt(R.n)}, fitted on ${nfmt(R.ntr)} fights)`, `Backtest walk-forward — Lab (n = ${nfmt(R.n)}, ajustado em ${nfmt(R.ntr)} lutas)`)}</h2><div class="card" style="padding:.6rem 1.1rem">${hd}${labRows}<p class="mu sm">${T(`Exact displayed assembly (physiological decay, mass, WHR uncertainty and preselection included), established fighters only; the displayed pick ★ ${R.best} was preselected in the inner period before ${fmt(R.cut)}. Full design and limits are in the Stats Lab tab.`, `Montagem exatamente como exibida (decaimento fisiológico, massa, incerteza do WHR e pré-seleção incluídos), só lutadores estabelecidos; a escolha exibida ★ ${R.best} foi pré-selecionada no período interno anterior a ${fmt(R.cut)}. O desenho completo e os limites estão na aba Lab Estatístico.`)}</p></div>` : ''}
+  <p class="mu sm">${T('Models are validated on past data: a pattern is a hypothesis, not proof, and no model predicts a single fight with certainty. Details and calibration charts are in the Stats Lab tab.', 'Os modelos são validados em dados passados: um padrão é uma hipótese, não uma prova, e nenhum modelo prevê uma luta isolada com certeza. Detalhes e gráficos de calibração estão na aba Lab Estatístico.')}</p>`);
 }
 
-export function vLab() {
+export async function vLab() {
   M(`<h1>Lab</h1><div id="lb"><p class="mu">${T('Computing…', 'Calculando…')}</p></div>`);
+  await ensureLabExtras();
   setTimeout(() => {
     const el = $('#lb'); if (!el) return;
     const R = lab();
     el.innerHTML = R && !R.none ? labHtml(R) : `<p class="empty">${T('Not enough fights with stats yet.', 'Ainda não há lutas suficientes com estatísticas.')}</p>`;
-    const b = $('#tb'); if (b) b.onclick = tune;
     labChips();
   }, 30);
 }

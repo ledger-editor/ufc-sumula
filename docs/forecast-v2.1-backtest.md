@@ -342,3 +342,96 @@ vacância e expõe `log_loss_multiclass`, `brier_multiclass`, `mean_scores`,
 `persistence_baseline` e `rank_softmax_baseline` para o harness futuro.
 **Ele não calibra o modelo v2.1** — sem snapshots históricos congelados,
 não há calibração honesta para fazer.
+
+
+## Ajustes v2.2 pós-auditoria dos PNGs (21/12/2026)
+
+A v2.2 mantém o protocolo acima, mas altera o ponto provisório antes do
+backtest: vacância anual
+`min(0,40; 0,045 + 0,035*Δidade + 0,08[lesão] + bônus_inatividade)`,
+com bônus de inatividade +0,03/+0,07/+0,13 acima de 9/12/18 meses;
+gatilho de vacância/unificação forçada ao cruzar 14 meses sem defender
+na temporada simulada, sem o ex-campeão disputar o cinturão recém-vago;
+softmax de matchmaking com escores multiplicados por 1,25 e
+`epsilon ~ N(0, 0,25²)`; penalidade de inatividade do #1 oficial com
+piso `ln(0,85)` (no máximo -15% no peso); exibição com Top 3 sempre
+preenchido pelos três maiores percentuais >=2%, `Outros` do 4º em
+diante e headers sociais de no máximo 20 caracteres. Esses ajustes são
+calibração editorial pós-auditoria, não resultado do walk-forward; a
+grade do backtest deve incluí-los como ponto a testar, não como verdade.
+
+### Seção 3 da v2.2 — fechamento (21/12/2026)
+
+Itens completados sobre os ajustes acima, ainda como ponto provisório
+pré-backtest (não calibração):
+
+- **Ex-campeão fora da vaga na temporada.** Quem vaga — vacância
+  aleatória ou gatilho forçado de 14 meses — entra num conjunto de
+  excluídos da temporada e não disputa cinturão vago de novo nela:
+  vale para a disputa vaga sorteada por softmax, para a anunciada sem
+  data (oponente sorteado fora do conjunto; se o anunciado é quem
+  vagou, a anunciada morre e agenda-se a vaga) e para luta marcada
+  undisputed com o cinturão vago (não coroa se um dos lados está
+  excluído). Desafiar o novo campeão em defesa continua permitido —
+  defesa não é disputa de vaga.
+- **Vacância reaplicável a novos campeões.** A taxa anual
+  `min(0,40; 0,045 + 0,035*Δidade + 0,08[lesão] + bônus_inatividade)`
+  vira hazard mensal `lambda = -ln(1-a)/12`, com `a` recalculado
+  quando a inatividade do detentor cruza 9/12/18 meses durante a
+  posse. Cada posse — campeão inicial, novo campeão coroado ou defesa
+  mantida — sorteia seu próprio tempo de vacância com Δidade, sinal de
+  lesão e inatividade do detentor atual (inatividade zera ao lutar e
+  volta a contar se ele não defender; idade/lesão são os da base, sem
+  lesão nova simulada). Anti-loop: sorteio invalidado por `tenureId`
+  quando a posse muda, teto de 3 vacâncias por temporada para novos sorteios
+  (`maxVacanciesPerSeason`; o gatilho forçado de 14m continua valendo), guarda de 40 eventos por simulação e
+  disputa vaga sempre no futuro (Gamma). O teto de 0,40 é da taxa
+  anual; a probabilidade do episódio no horizonte pode passar dele se
+  o horizonte passar de um ano ou o hazard subir com a inatividade.
+- **Shrinkage da cadência Gamma divisão→pooled.** Prior pooled com
+  média 7,83 meses e shape `k=4,12` (constantes em
+  `FORECAST_PARAMS`, a recalibrar no walk-forward). Peso da divisão
+  `w = n/(n+8)`, `n` = intervalos undisputed da divisão em 10 anos e
+  8 = intervalos pseudo-observações do prior. Média encolhida linear:
+  `w*média_div + (1-w)*7,83`. Shape em escala log:
+  `exp(w*ln k_div + (1-w)*ln 4,12)`, com `k_div` por método dos
+  momentos. Sai o teto antigo `shape<=5` (várias divisões batiam
+  nele; na base de 21/12/2026, shapes encolhidos vão de ~3,0 a ~7,1);
+  restam guardas numéricas largas (média em [4,14], shape em
+  [1,3,12], shape bruto em [0,8,15]). Divisão sem intervalos usa o
+  pooled puro; não há mais fallback global que apague a divisão.
+- **Forma latente com `formSd` efetivo.** `eta_i ~ N(0, formSd_i^2)`,
+  `formSd_i = clamp(gamma*whr_sd_i, 0,18, 0,45)`, `gamma=1/800`, e
+  `logit(p) = logit(pBlend)/1,08 + etaA - etaB`. Antes o sorteio usava
+  `whr_sd` cru com `gamma` aplicado depois, sem o clamp; agora eta já
+  nasce em escala de logit e `gamma` só define o desvio (sem
+  multiplicação duplicada).
+- **Expiração do bônus de eliminatória (+1,75).** Disputar cinturão —
+  defesa, vaga, anunciada ou marcada undisputed, coroando ou não — ou
+  perder qualquer luta na temporada expira o bônus dos envolvidos.
+  Ganhar eliminatória (ou luta de caminho equivalente não-undisputed)
+  é o único jeito de (re)obtê-lo.
+- **WHR do pool é o efetivo.** Extras e `zWHR` usam
+  `analytics.whr_eff` (que na geração é `whr - phys_pen`; conferido
+  campo a campo em `data/analytics.json`: `whr`, `whr_eff`, `whr_sd`
+  e `phys_pen` presentes para todos os lutadores). Fallback, nessa
+  ordem: WHR JS convergido `getE('ALL').RM.cur - physDecay(id).pen`;
+  depois `analytics.whr - phys_pen`, que reconstrói o efetivo.
+  `analytics.whr` bruto, sem desconto físico, nunca entra — sem
+  desconto disponível o WHR é `null` (extra fora do pool, `zWHR=0`).
+  A fonte usada fica em `whrSource` de cada candidato do pool.
+- **Semente determinística completa.** Hash de base/ano/divisão/pool
+  mais hash estável (chaves ordenadas) de upcoming e overrides mais a
+  data de referência (dia de `now`). As representações em memória são
+  `S.up` (events de `upcoming.json`) e `S.ov` (overrides já com
+  merges/div/exclude do boot) — equivalentes carregados dos arquivos.
+  A chave de cache do prognóstico usa os mesmos componentes, para não
+  devolver resultado velho se upcoming/overrides/dia mudarem na sessão.
+
+Riscos/pendências honestas: constantes pooled (7,83/4,12), peso do
+prior (8), teto anti-loop (3) e a semântica de hazard por posse são
+escolhas provisórias pré-registradas aqui para a grade do backtest,
+não estimativas calibradas; sinal de lesão do novo campeão é o da
+base e pode estar vencido quando ele é coroado; e a exclusão do
+ex-campeão vale para disputa de vaga na temporada inteira, leitura
+mais estrita que só a vaga imediata.

@@ -517,14 +517,29 @@ def parse_live_wiki_roster(by_name, fighters=None):
     }
 
 
+def market_fights_and_pre_elo():
+    """Lutas + Elo pré-luta para a comparação com o mercado (odds).
+
+    Usa analytics.load_fights() — NÃO o fights.json cru: exclui NC e lutas
+    em overrides.exclude, aplica overrides.merges (ids fundidos) e
+    overrides.div, e ordena cronologicamente. Antes, NC entrava no
+    run_elo como empate 0,5 e contaminava o Elo pré-luta das lutas
+    seguintes, e merges/divergências de divisão eram ignorados no
+    casamento com as odds. Sem dependência de analytics.json: o Elo é
+    reconstruído aqui, o que permite rodar enrich ANTES de analytics.py
+    no workflow (analytics lê o fighters.json já enriquecido)."""
+    import analytics
+
+    analytics.DATA = DATA  # mesmo diretório de dados dos dois módulos
+    fights = analytics.load_fights()
+    pre_elo = {}
+    analytics.run_elo(fights, pre_elo)
+    return fights, pre_elo
+
+
 def main():
     fighters = json.loads((DATA / "fighters.json").read_text(encoding="utf-8"))
-    fights = json.loads((DATA / "fights.json").read_text(encoding="utf-8"))
-    analytics = json.loads((DATA / "analytics.json").read_text(encoding="utf-8"))
-    pre_elo = {}
-    # Reconstruct pre-fight ELO from analytics.py logic for market comparison
-    from analytics import run_elo
-    run_elo(fights, pre_elo)
+    fights, pre_elo = market_fights_and_pre_elo()
 
     name_counts = Counter(norm(f["name"]) for f in fighters)
     by_name = {norm(f["name"]): f["id"] for f in fighters if name_counts[norm(f["name"])] == 1}

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """analytics.py: consolida estatísticas avançadas a partir de data/fights.json.
 
-Roda logo depois do scraper.py e grava arquivos leves em data/:
+Roda depois do scraper.py e do enrich_external.py (que enriquece fighters.json)
+e grava arquivos leves em data/:
   - analytics.json (ELO, DLI, currículo, SoS e benchmarks por divisão)
   - decisions.json (auditoria de decisões / "roubo?" via regressão logística L2)
   - live.json (probabilidade de vitória ao vivo round a round - WPA)
@@ -96,9 +97,14 @@ def klass(method):
 TOURN_RE = re.compile(r"ultimate fighter|\btuf\b|road to ufc|tournament|ultimate ultimate|ultimate japan", re.I)
 
 
+BMF_RE = re.compile(r"\bbmf\b", re.I)
+
+
 def is_real_title(f):
+    # BMF segue a categoria dos lutadores, mas não é cinturão divisional;
+    # torneio/TUF/Road to UFC idem (alinhado a extras.py, scraper.py e JS).
     tt = (f.get("tt") or "").lower()
-    if TOURN_RE.search(tt) or "bmf" in tt:
+    if TOURN_RE.search(tt) or BMF_RE.search(tt):
         return False
     return bool(f.get("title")) or "championship" in tt
 
@@ -259,6 +265,41 @@ def _days_since(d_str, ref_str="2026-11-15"):
         return 0
 
 
+def empirical_hazards(fights):
+    """Hazard empírico de interrupção por round (R1..R5), exportado em
+    analytics.json -> league.hazards.
+
+    Denominador (n): lutas que CHEGARAM ao round (round final >= r);
+    numerador: KO/TKO ou SUB encerrados exatamente naquele round.
+    Empates/decisões contam exposição sem evento; NC não entra (load_fights
+    já exclui, e aqui res fora de a/b/draw é ignorado por segurança)."""
+    exposed = [0] * 5
+    ko = [0] * 5
+    sub = [0] * 5
+    for f in fights:
+        if f.get("res") not in ("a", "b", "draw"):
+            continue
+        try:
+            end_rd = int(f.get("round") or 0)
+        except (TypeError, ValueError):
+            end_rd = 0
+        if end_rd < 1:
+            continue
+        for r_i in range(min(5, end_rd)):
+            exposed[r_i] += 1
+        if f.get("res") in ("a", "b") and 1 <= end_rd <= 5:
+            kind, _ = klass(f.get("method"))
+            if kind == "ko":
+                ko[end_rd - 1] += 1
+            elif kind == "sub":
+                sub[end_rd - 1] += 1
+    return {
+        "ko": [round(ko[i] / max(exposed[i], 1), 4) for i in range(5)],
+        "sub": [round(sub[i] / max(exposed[i], 1), 4) for i in range(5)],
+        "n": exposed,
+    }
+
+
 def run_rapm_and_context(fights):
     """Calcula:
     1) OPA™ (MMA-RAPM via Gauss-Seidel com meia-vida de 3,0 anos e Tempo em Pé Limpo):
@@ -279,8 +320,6 @@ def run_rapm_and_context(fights):
     raw_stand = defaultdict(lambda: [0.0, 0.0])  # [weighted_str, weighted_min]
     stamina_acc = defaultdict(lambda: [0.0, 0.0, 0.0, 0.0])  # [r1_out, n1, r3_out, n3]
 
-    # Sobrevivência por round (R1..R5): [expostos, KOs, SUBs]
-    rd_haz = [[0, 0, 0] for _ in range(5)]
     # Histórico longitudinal de categoria e KO
     last_div = {}
     wt_move = {}
@@ -293,19 +332,6 @@ def run_rapm_and_context(fights):
         dt = f.get("date") or max_dt
         dv = f.get("div") or "Outros"
         kind, _ = klass(f.get("method"))
-        try:
-            end_rd = int(f.get("round") or 0)
-        except ValueError:
-            end_rd = 0
-        if end_rd >= 1 and f.get("res") in ("a", "b", "draw"):
-            max_r = min(5, end_rd)
-            for r_i in range(max_r):
-                rd_haz[r_i][0] += 1
-            if f.get("res") in ("a", "b") and 1 <= end_rd <= 5:
-                if kind == "ko":
-                    rd_haz[end_rd - 1][1] += 1
-                elif kind == "sub":
-                    rd_haz[end_rd - 1][2] += 1
 
         # Mudança de categoria (apenas entre categorias oficiais do mesmo gênero)
         if dv in DIV_IDX and f.get("res") in ("a", "b", "draw"):
@@ -423,10 +449,7 @@ def run_rapm_and_context(fights):
             "stam": round(max(0.55, min(1.45, stam)), 3),
         }
 
-    haz_summary = {
-        "ko": [round(x[1] / max(x[0], 1), 4) for x in rd_haz],
-        "sub": [round(x[2] / max(x[0], 1), 4) for x in rd_haz],
-    }
+    haz_summary = empirical_hazards(fights)
     wj_summary = {}
     for k, v in wt_jumps.items():
         n = max(v["n"], 1)
@@ -468,7 +491,7 @@ def run_whr_py(fights):
         N[ib].append(nb)
 
     chains = list(N.values())
-    for _ in range(7):
+    for _ in range(40):  # mesmo teto/critério do WHR JS (WHR_MAX_ITER/WHR_TOL)
         mx = 0.0
         for a in chains:
             n = len(a)
@@ -722,9 +745,18 @@ def inv(M):
     return [row[n:] for row in A]
 
 
-def fit_lr(X, y, lam=1.0, max_iter=3):
-    """Regressão logística ridge (Newton), variáveis padronizadas. Sem dependências."""
+def fit_lr(X, y, lam=1.0, max_iter=18):
+    """Regressão logística ridge (Newton), variáveis padronizadas. Sem dependências.
+
+    max_iter=18 (com parada antecipada por convergência): 3 iterações
+    deixavam coeficientes longe do ótimo em amostras grandes/separáveis.
+    X/y vazios ou desalinhados são erro explícito, nunca modelo zerado
+    silencioso (foi assim que o prior do WPA virou p=0,5/ln2)."""
+    if not X or not y or len(X) != len(y):
+        raise ValueError(f"fit_lr: X/y vazios ou desalinhados (len(X)={len(X)}, len(y)={len(y)})")
     n, k = len(X), len(X[0])
+    if k == 0 or any(len(x) != k for x in X):
+        raise ValueError("fit_lr: linhas de X com larguras inconsistentes")
     sd = [math.sqrt(sum(x[j] ** 2 for x in X) / n) or 1.0 for j in range(k)]
     Z = [[x[j] / sd[j] for j in range(k)] for x in X]
     b, H = [0.0] * k, None
@@ -774,15 +806,49 @@ def sig_(z):
 DEC_GROUPS = {"strike": [0, 1, 6], "grap": [2, 4, 7], "sub": [5], "kd": [3]}
 
 
+def temporal_folds(n, folds=FOLDS):
+    """Fold de cada item (já em ordem cronológica) em blocos temporais contíguos.
+
+    Substitui o hash aleatório (crc32 % FOLDS), que misturava eras no treino
+    e no teste e escondia deriva temporal do modelo. Blocos quase iguais:
+    os primeiros `n % folds` blocos levam um item a mais. Ressalva: é CV
+    bloqueada, não walk-forward — o modelo do bloco k treina nos demais
+    blocos (incl. posteriores); serve para comparar/importância sem o
+    vazamento de vizinhos temporais do hash, não como backtest puro."""
+    if n <= 0 or folds <= 0:
+        return []
+    base, extra = divmod(n, folds)
+    out = []
+    for k in range(folds):
+        out.extend([k] * (base + (1 if k < extra else 0)))
+    return out
+
+
 def cv_logloss(rows, drop=()):
-    """Log-loss sem as variáveis em `drop` (importância por grupo)."""
-    keep = [j for j in range(len(DEC_NAMES)) if j not in drop]
-    m = fit_lr([[r["x"][j] for j in keep] for r in rows], [r["y"] for r in rows], max_iter=4)
-    tot = 0.0
-    for r in rows:
-        p = sig_(lr_logit(m, [r["x"][j] for j in keep]))
-        tot -= math.log(max(p if r["y"] == 1.0 else 1.0 - p, 1e-6))
-    return tot / len(rows)
+    """Log-loss FORA DO FOLD sem as variáveis em `drop` (importância por grupo).
+
+    Para cada fold, treina nos outros folds e avalia só no fold retido —
+    comparável ao ll fora do fold do modelo completo. (Antes treinava e
+    avaliava nas mesmas linhas: importância otimista/incomparável.)"""
+    if not rows:
+        raise ValueError("cv_logloss: rows vazio")
+    keep = [j for j in range(len(rows[0]["x"])) if j not in drop]
+    if not keep:
+        raise ValueError("cv_logloss: drop remove todas as variáveis")
+    tot, n_eval = 0.0, 0
+    for k in sorted({r["fold"] for r in rows}):
+        train = [r for r in rows if r["fold"] != k]
+        test = [r for r in rows if r["fold"] == k]
+        if not train or not test:
+            continue
+        m = fit_lr([[r["x"][j] for j in keep] for r in train], [r["y"] for r in train])
+        for r in test:
+            p = sig_(lr_logit(m, [r["x"][j] for j in keep]))
+            tot -= math.log(max(p if r["y"] == 1.0 else 1.0 - p, 1e-6))
+            n_eval += 1
+    if not n_eval:
+        raise ValueError("cv_logloss: nenhum fold avaliável (fold único?)")
+    return tot / n_eval
 
 
 def run_decisions(fights):
@@ -800,9 +866,13 @@ def run_decisions(fights):
         x = [sign * sum(v[j] for v in vs) for j in range(len(DEC_NAMES))]
         subj_won = (f["res"] == "a") != bool(fl)
         rows.append({"id": f["id"], "x": x, "y": 1.0 if subj_won else 0.0, "rv": [[sign * c for c in v] for v in vs],
-                     "fold": zlib.crc32(f["id"].encode()) % FOLDS, "sub": sub, "f": f, "sj": subj_won})
+                     "date": f.get("date") or "", "sub": sub, "f": f, "sj": subj_won})
     if len(rows) < 300:
         return None
+    # Folds temporais (blocos cronológicos contíguos), não hash aleatório.
+    rows.sort(key=lambda r: (r["date"], r["id"]))
+    for r, k in zip(rows, temporal_folds(len(rows), FOLDS)):
+        r["fold"] = k
     full = fit_lr([r["x"] for r in rows], [r["y"] for r in rows])
     models = [fit_lr([r["x"] for r in rows if r["fold"] != k], [r["y"] for r in rows if r["fold"] != k]) for k in range(FOLDS)]
     order, n_listed, n_wf, n_un = judge_order(fights)
@@ -828,7 +898,8 @@ def run_decisions(fights):
     n = len(rows)
     model = {"n": n, "acc": round(agree / n, 4), "ll": round(ll / n, 4),
              "acc_by": {k: [round(v[0] / v[1], 4), v[1]] for k, v in by.items()},
-             "classes": [cnt[i] for i in range(4)], "cuts": list(CLS_CUTS), "folds": FOLDS, "names": DEC_NAMES,
+             "classes": [cnt[i] for i in range(4)], "cuts": list(CLS_CUTS), "folds": FOLDS,
+             "fold_scheme": "temporal_blocks", "names": DEC_NAMES,
              "judge_order": order, "judge_check": [n_listed, n_wf, n_un],
              "imp": {g: round(cv_logloss(rows, ix) - ll / n, 4) for g, ix in DEC_GROUPS.items()},
              "b": [round(full["b"][j] / full["sd"][j], 4) for j in range(len(DEC_NAMES))],
@@ -863,8 +934,13 @@ def run_live(fights, pre):
         items.append({"id": f["id"], "prior": prior, "y": 1.0 if won else 0.0, "rows": rows, "fold": zlib.crc32(f["id"].encode()) % FOLDS})
     if len(items) < 300:
         return None
-    m0 = [fit_lr([[i["prior"]] for i in items if i["fold"] != k], [i["y"] for i in items if it_fold != k])
-          for k in range(FOLDS) for it_fold in [k]]
+    # Prior (só Elo pré-luta) fora do fold: X e y vêm dos MESMOS itens de
+    # treino. (Bug anterior: o y era filtrado por `it_fold != k` com
+    # it_fold == k, ou seja, vetor y vazio -> coeficiente 0, p=0,5 sempre
+    # e ll0 = ln(2) = 0,6931 em todos os grupos.)
+    m0 = [fit_lr([[i["prior"]] for i in items if i["fold"] != k],
+                 [i["y"] for i in items if i["fold"] != k])
+          for k in range(FOLDS)]
     groups = {}
     for i in items:
         for r, x in enumerate(i["rows"], 1):
@@ -1018,6 +1094,11 @@ def run_cards(fights, fighters):
 
     raw = {}
     for d, ids in members.items():
+        # Pool "ALL" (divisões pequenas): o z-score usa a população inteira
+        # como referência, mas a atribuição abaixo é SÓ de quem pertence ao
+        # pool. Antes, a passagem ALL sobrescrevia raw[] de todos os
+        # lutadores (inclusive divisionais) se rodasse depois deles — o
+        # resultado dependia da ordem de inserção dos pools.
         if d == "ALL":
             ids = list(met)
         z = {}
@@ -1032,7 +1113,7 @@ def run_cards(fights, fighters):
             z[key] = [sum(w * c[k] for w, c in zip(wt, cols)) / sum(wt) for k in range(len(ids))]
 
         for k, i in enumerate(ids):
-            if pools[i] != d and d != "ALL":
+            if pools[i] != d:
                 continue
             f = fighters[i]
             elo_cur = f["e"]
@@ -1424,8 +1505,11 @@ def run_styles_refs_home(fights, fighters, bio_map):
 def main():
     fights = load_fights()
     if not fights:
-        print("analytics: data/fights.json ausente ou vazio; nada a fazer.")
-        return 0
+        # Falha crítica: sem lutas não há analytics novo; sair != 0 para o
+        # workflow parar em vez de publicar o JSON velho como se fosse novo.
+        print("::error::analytics: data/fights.json ausente ou vazio; nenhum JSON foi atualizado.",
+              file=sys.stderr)
+        return 1
     max_dt = max((f.get("date") or "2026-11-15") for f in fights)
     fp = DATA / "fighters.json"
     bio_map = {}
@@ -1509,36 +1593,46 @@ def main():
         "divisions": bench,
         "fighters": fighters,
     }
-    DATA.mkdir(exist_ok=True)
-    (DATA / "analytics.json").write_text(json.dumps(out, ensure_ascii=False, separators=(",", ":")), "utf-8")
-    size = (DATA / "analytics.json").stat().st_size / 1024
-    print(f"analytics: {len(fighters)} lutadores, {len(bench) - 1} divisões, {size:.0f} KB -> data/analytics.json")
-    try:
-        dec = run_decisions(fights)
-        if dec:
-            (DATA / "decisions.json").write_text(json.dumps(dec, ensure_ascii=False, separators=(",", ":")), "utf-8")
-            m = dec["model"]
-            print(f"decisions: {m['n']} decisões, concordância {m['acc']*100:.1f}% (validação cruzada), "
-                  f"classes {m['classes']} -> data/decisions.json")
-        else:
-            print("decisions: poucas decisões com estatísticas; nada gerado.")
-    except Exception as ex:
-        print(f"decisions: erro ({ex}); decisions.json não foi atualizado.")
+    # Calcula TODOS os blocos antes de escrever qualquer arquivo: se um
+    # bloco crítico falhar (exceção ou dados insuficientes), nada é
+    # gravado, o processo sai != 0 e o workflow não publica mistura de
+    # JSON novo com JSON velho silencioso.
+    blocks = {"analytics": out}
+    failures = []
     for nome, fn in (
+        ("decisions", lambda: run_decisions(fights)),
         ("live", lambda: run_live(fights, pre_elo)),
         ("cards", lambda: (lambda r: r and {**r, "est": estimate_debuts(r["cards"], fighters)})(run_cards(fights, fighters))),
         ("validation", lambda: run_validation(fights, pre_elo)),
     ):
         try:
             res = fn()
-            if res:
-                (DATA / f"{nome}.json").write_text(json.dumps(res, ensure_ascii=False, separators=(",", ":")), "utf-8")
-                n = len(res["fights"]) if nome == "live" else len(res["cards"]) if nome == "cards" else res["elo_eval"]["n_fights"]
-                print(f"{nome}: {n} registros -> data/{nome}.json")
-            else:
-                print(f"{nome}: dados insuficientes; nada gerado.")
         except Exception as ex:
-            print(f"{nome}: erro ({ex}); data/{nome}.json não foi atualizado.")
+            failures.append(f"{nome}: {type(ex).__name__}: {ex}")
+            continue
+        if res:
+            blocks[nome] = res
+        else:
+            failures.append(f"{nome}: dados insuficientes para gerar o bloco")
+    if failures:
+        for msg in failures:
+            print(f"::error::analytics: falha crítica em {msg}; nenhum JSON foi atualizado.",
+                  file=sys.stderr)
+        return 1
+    DATA.mkdir(exist_ok=True)
+    for nome, res in blocks.items():
+        tmp = DATA / f".{nome}.json.tmp"
+        tmp.write_text(json.dumps(res, ensure_ascii=False, separators=(",", ":")), "utf-8")
+        tmp.replace(DATA / f"{nome}.json")
+    size = (DATA / "analytics.json").stat().st_size / 1024
+    print(f"analytics: {len(fighters)} lutadores, {len(bench) - 1} divisões, {size:.0f} KB -> data/analytics.json")
+    m = blocks["decisions"]["model"]
+    print(f"decisions: {m['n']} decisões, concordância {m['acc']*100:.1f}% (validação cruzada), "
+          f"classes {m['classes']} -> data/decisions.json")
+    for nome in ("live", "cards", "validation"):
+        res = blocks[nome]
+        n = len(res["fights"]) if nome == "live" else len(res["cards"]) if nome == "cards" else res["elo_eval"]["n_fights"]
+        print(f"{nome}: {n} registros -> data/{nome}.json")
     return 0
 
 
@@ -1546,5 +1640,6 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as ex:
-        print(f"analytics: erro ({ex}); analytics.json não foi atualizado.")
-        sys.exit(0)
+        print(f"::error::analytics: erro crítico ({type(ex).__name__}: {ex}); "
+              "nenhum JSON foi atualizado.", file=sys.stderr)
+        sys.exit(1)

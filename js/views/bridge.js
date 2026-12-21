@@ -4,7 +4,7 @@
    das métricas do analytics), estilo e maiores vitórias. Com um entrante
    escolhido, cada portão mostra a chance dele de passar (logística WHR). */
 import { $, M, S, T, U, YR, esc, fmt, ini, mid, photoOf, styLabel } from '../state.js';
-import { getE, isDivElig, physDecay } from '../models.js';
+import { CANONICAL_PARAMS, getE, isDivElig, physDecay } from '../models.js';
 import { isOnRoster } from '../ui.js';
 
 const DIVS = ['Heavyweight', 'Light Heavyweight', 'Middleweight', 'Welterweight',
@@ -52,7 +52,7 @@ function bestWins(E, id) {
 
 export function vBridge(divArg, entrantArg) {
   const dv = DIVS.includes(divArg) ? divArg : (DIVS.includes(S.div) ? S.div : 'Lightweight');
-  const E = getE('ALL'), P = S.P;
+  const E = getE('ALL'), P = CANONICAL_PARAMS;   /* Ponte é pública: sliders de Rankings não a alteram */
   const cut = P.act ? new Date(Date.now() - P.act * YR).toISOString().slice(0, 10) : '';
   const pool = E.rows
     .filter(x => x.n >= P.min && (!cut || x.last >= cut) && isDivElig(x.id, dv, false, x.n) && (!S.ros || isOnRoster(x.id)))

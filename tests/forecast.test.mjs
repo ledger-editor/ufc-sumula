@@ -49,7 +49,109 @@ for (const f of json('fighters.json')) S.F.set(f.id, f);
 
 assert.equal(forecast.defaultForecastYear(new Date(2026, 11, 19)), 2026);
 assert.equal(forecast.defaultForecastYear(new Date(2026, 11, 20)), 2027);
-assert.equal(forecast.FORECAST_PARAMS.version, '2.1');
+assert.equal(forecast.FORECAST_PARAMS.version, '2.2');
+assert.equal(forecast.FORECAST_PARAMS.epsilonSd, 0.25);
+assert.equal(forecast.FORECAST_PARAMS.softmaxScale, 1.25);
+assert.equal(forecast.FORECAST_PARAMS.displayCutPct, 2);
+assert.equal(forecast.FORECAST_PARAMS.forcedVacancyMonths, 14);
+/* Vacância v2.2: fórmula exata + bônus de inatividade v2.1. */
+assert.ok(Math.abs(forecast.vacancyAnnualFor({}) - 0.045) < 1e-12);
+assert.ok(Math.abs(forecast.vacancyAnnualFor({ageExcess: 2, injury: true, inactiveMonths: 13}) - (0.045 + 0.07 + 0.08 + 0.07)) < 1e-12);
+assert.equal(forecast.vacancyAnnualFor({ageExcess: 20, injury: true, inactiveMonths: 30}), 0.40);
+assert.equal(forecast.vacancyInactivityBonus(9), 0);
+assert.equal(forecast.vacancyInactivityBonus(10), 0.03);
+assert.equal(forecast.vacancyInactivityBonus(13), 0.07);
+assert.equal(forecast.vacancyInactivityBonus(19), 0.13);
+/* Proteção do #1: penalidade de inatividade nunca pior que ln(0,85). */
+assert.equal(forecast.inactivityPenalty(1, 36), Math.log(0.85));
+assert.ok(Math.abs(Math.exp(forecast.inactivityPenalty(1, 36)) - 0.85) < 1e-12);
+assert.ok(forecast.inactivityPenalty(8, 36) < Math.log(0.85));
+assert.equal(forecast.inactivityPenalty(1, 9), 0);
+assert.equal(forecast.forcedVacancyTime(0, 123), Infinity);
+assert.ok(forecast.forcedVacancyTime(Date.UTC(2025,0,1), Date.UTC(2026,11,21)) === Date.UTC(2026,11,21),
+  'gatilho de 14 meses já vencido deve disparar agora');
+assert.ok(forecast.forcedVacancyTime(Date.UTC(2026,0,1), Date.UTC(2026,11,21)) > Date.UTC(2027,2,1));
+/* Headers sociais curtos: máx. 20 caracteres. */
+assert.equal(forecast.forecastShortHeader([]), 'Sem disputa');
+assert.equal(forecast.forecastShortHeader([{announced: true, kind: 'title', date: null}]), 'Disputa anunciada');
+assert.equal(forecast.forecastShortHeader([{kind: 'eliminator', date: '2027-01-23'}]), 'Eliminatória 23/01');
+assert.equal(forecast.forecastShortHeader([{kind: 'contender', date: '2027-01-16'}]), 'Contender 16/01');
+assert.equal(forecast.forecastShortHeader([{kind: 'title', date: '2027-01-30'}]), 'Disputa 30/01');
+for (const h of [
+  forecast.forecastShortHeader([{kind: 'eliminator', date: '2027-01-23'}, {kind: 'eliminator', date: '2027-01-30'}]),
+  forecast.forecastShortHeader([{announced: true, kind: 'title', date: null}, {kind: 'contender', date: '2027-01-16'}]),
+]) assert.ok(h.length <= 20, `header longo demais: ${h}`);
+/* Seção 3 v2.2: shrinkage de cadência, formSd, vacância reaplicável,
+   expiração do bônus, WHR efetivo e semente com upcoming/overrides. */
+assert.equal(forecast.FORECAST_PARAMS.cadencePooledMeanMonths, 7.83);
+assert.equal(forecast.FORECAST_PARAMS.cadencePooledShape, 4.12);
+assert.equal(forecast.FORECAST_PARAMS.cadencePriorIntervals, 8);
+assert.equal(forecast.formSdFor(100), 0.18, 'formSd piso');
+assert.ok(Math.abs(forecast.formSdFor(220) - 0.275) < 1e-12);
+assert.equal(forecast.formSdFor(1000), 0.45, 'formSd teto');
+assert.ok(Math.abs(forecast.fightProbFromBlend(0.5, 0.45, -0.45) -
+  1 / (1 + Math.exp(-0.9))) < 1e-12, 'eta já em logit, sem gamma duplicado');
+{
+  const pooledOnly = forecast.shrinkCadence({n: 0});
+  assert.equal(pooledOnly.meanMonths, 7.83);
+  assert.equal(pooledOnly.shape, 4.12);
+  assert.equal(pooledOnly.weight, 0);
+  const half = forecast.shrinkCadence({mean: 10, shape: 9, n: 8});
+  assert.equal(half.weight, 0.5);
+  assert.ok(Math.abs(half.meanMonths - (10 + 7.83) / 2) < 1e-12);
+  assert.ok(Math.abs(half.shape - Math.sqrt(9 * 4.12)) < 1e-12, 'shape em escala log');
+  const regular = forecast.shrinkCadence({mean: 7.56, shape: 9.48, n: 15});
+  assert.ok(regular.shape > 5 && regular.shape < 9.48,
+    `shape não pode bater no teto antigo de 5: ${regular.shape}`);
+  assert.ok(regular.meanMonths > 7.56 && regular.meanMonths < 7.83);
+}
+{
+  const segs = forecast.vacancySegments({inactiveMonths: 8, months: 12});
+  assert.deepEqual(segs.map(x => Math.round(x.months)), [1, 3, 6, 2]);
+  assert.deepEqual(segs.map(x => +x.annual.toFixed(3)), [0.045, 0.075, 0.115, 0.175],
+    'bônus de inatividade entra ao cruzar 9/12/18m durante a posse');
+  const young = forecast.vacancyProbOverMonths({months: 12});
+  const oldInjured = forecast.vacancyProbOverMonths(
+    {ageExcess: 3, injury: true, inactiveMonths: 13, months: 12});
+  assert.ok(oldInjured > young * 3, 'idade/lesão/inatividade do detentor sobem o hazard');
+  const start = Date.UTC(2027, 0, 1), end = Date.UTC(2029, 0, 1);
+  const u = () => 0.05;
+  const tYoung = forecast.drawVacancyTime(u, {startTime: start, endTime: end});
+  const tOld = forecast.drawVacancyTime(u,
+    {ageExcess: 3, injury: true, inactiveMonths: 13, startTime: start, endTime: end});
+  assert.ok(tOld < tYoung, 'novo detentor velho/lesionado vaga antes com o mesmo sorteio');
+  assert.equal(forecast.drawVacancyTime(() => 0.999999,
+    {startTime: start, endTime: Date.UTC(2028, 0, 1)}), Infinity);
+}
+{
+  const bonus = new Set(['a', 'b', 'c']);
+  forecast.expireEliminatorBonus(bonus, 'a', 'b');
+  assert.deepEqual([...bonus], ['c'], 'disputar cinturão/perder expira o +1,75');
+}
+assert.deepEqual(forecast.resolveEffectiveWhr({whrEff: 1900, rawWhr: 2000}),
+  {value: 1900, source: 'analytics.whr_eff'});
+assert.deepEqual(forecast.resolveEffectiveWhr({jsWhr: 1950, physPen: 80, rawWhr: 2000}),
+  {value: 1870, source: 'js-whr-physDecay'});
+assert.deepEqual(forecast.resolveEffectiveWhr({rawWhr: 2000, physPen: 80}),
+  {value: 1920, source: 'analytics.whr-phys_pen'});
+assert.deepEqual(forecast.resolveEffectiveWhr({rawWhr: 2000}),
+  {value: null, source: null}, 'WHR bruto sem desconto físico não entra');
+{
+  const base = {baseStamp: 'base', targetYear: 2027, divKey: 'Heavyweight',
+    poolIds: ['a', 'b'], upcoming: [{date: '2027-01-30', fights: [{a: 'x'}]}],
+    overrides: {merges: {}, div: {f1: 'Heavyweight'}},
+    referenceDate: new Date(2026, 11, 21)};
+  const seed = forecast.forecastSeedText(base);
+  assert.equal(forecast.stableHashHex({b: 1, a: 2}), forecast.stableHashHex({a: 2, b: 1}),
+    'hash estável ignora ordem de chaves');
+  assert.notEqual(forecast.forecastSeedText({...base,
+    upcoming: [{date: '2027-02-01', fights: [{a: 'x'}]}]}), seed,
+    'upcoming muda a semente');
+  assert.notEqual(forecast.forecastSeedText({...base,
+    overrides: {merges: {}, div: {}}}), seed, 'overrides mudam a semente');
+  assert.notEqual(forecast.forecastSeedText({...base,
+    referenceDate: new Date(2026, 11, 22)}), seed, 'data de referência muda a semente');
+}
 assert.equal(forecast.FORECAST_PARAMS.temperature, 1.08);
 assert.ok(forecast.FORECAST_PARAMS.nSim >= 5000 && forecast.FORECAST_PARAMS.nSim <= 10000);
 assert.equal(forecast.ageLimitForKg(66), 35);
@@ -71,13 +173,42 @@ assert.equal(results.length, 11);
 for (const r of results) {
   assert.ok(r, 'divisão ausente');
   assert.ok(r.top.length >= 1 && r.top.length <= 3, `${r.key}: Top exibido inválido`);
-  assert.ok(r.top.every(c => c.pct >= 4), `${r.key}: candidato abaixo de 4% exibido`);
+  assert.ok(r.top.every(c => c.pct >= 2), `${r.key}: candidato abaixo de 2% exibido`);
+  assert.equal(r.top.length, Math.min(3, r.pool.filter(c => c.pct >= 2).length >= 3 ? 3 : r.top.length),
+    `${r.key}: Top 3 deveria estar preenchido quando há 3 candidatos >=2%`);
+  if (r.pool[2]?.pct >= 2) assert.equal(r.top.length, 3, `${r.key}: Top 3 não preenchido`);
+  assert.deepEqual(r.top.map(c => c.id), r.pool.slice(0, r.top.length).map(c => c.id),
+    `${r.key}: Top exibido não são os maiores percentuais`);
+  assert.ok(r.shortHeader.length <= 20, `${r.key}: header longo demais: ${r.shortHeader}`);
   assert.ok(r.top.every(c => Number.isInteger(c.displayPct)), `${r.key}: percentual exibido não inteiro`);
   assert.equal(r.top.reduce((s,c)=>s+c.displayPct,0) + r.othersDisplayPct + r.vacantDisplayPct, 100,
     `${r.key}: Top + Outros + Vago não soma 100`);
   assert.ok(r.whrExtraCount <= 5, `${r.key}: extras WHR acima de 5`);
   assert.equal(r.model, 'Blend');
-  assert.ok(r.cadenceMeanMonths >= 4.5 && r.cadenceMeanMonths <= 13);
+  assert.ok(r.cadenceMeanMonths >= 4 && r.cadenceMeanMonths <= 14);
+  assert.equal(r.cadenceSource, 'division-shrunk-to-pooled', `${r.key}: cadência sem shrinkage`);
+  assert.ok(Math.abs(r.cadenceShrinkWeight -
+    r.cadenceIntervalCount / (r.cadenceIntervalCount + 8)) < 1e-12,
+    `${r.key}: peso de shrinkage != n/(n+8)`);
+  assert.equal(r.cadencePooledMeanMonths, 7.83);
+  assert.equal(r.cadencePooledShape, 4.12);
+  if (r.cadenceRawMeanMonths != null) {
+    const lo = Math.min(r.cadenceRawMeanMonths, 7.83), hi = Math.max(r.cadenceRawMeanMonths, 7.83);
+    assert.ok(r.cadenceMeanMonths >= lo - 1e-9 && r.cadenceMeanMonths <= hi + 1e-9,
+      `${r.key}: média encolhida fora do intervalo divisão-pooled`);
+  }
+  assert.ok(r.vacancyEventsPerSim >= r.forcedVacancyEventsPerSim &&
+    r.vacancyEventsPerSim <= 4, `${r.key}: vacâncias/sim fora do anti-loop`);
+  assert.match(r.seedHash, /^[0-9a-f]{8}$/, `${r.key}: seedHash ausente`);
+  for (const c of r.pool) {
+    const an = S.an.fighters[c.id];
+    if (an) {
+      assert.equal(c.whr, an.whr_eff, `${r.key}: ${c.name} WHR não é whr_eff`);
+      assert.equal(c.whrSource, 'analytics.whr_eff');
+    }
+    assert.ok(c.formSd >= 0.18 && c.formSd <= 0.45, `${r.key}: formSd fora do clamp`);
+    assert.ok(Math.abs(c.formSd - forecast.formSdFor(c.whrSd)) < 1e-12);
+  }
   const total = r.top.reduce((s, c) => s + c.pct, 0) + r.othersPct + r.vacantPct;
   assert.ok(Math.abs(total - 100) < 0.01, `${r.key}: probabilidades somam ${total}`);
   assert.ok(r.poolSize >= 10, `${r.key}: pool estreito demais (${r.poolSize})`);
@@ -118,6 +249,10 @@ assert.ok(poolNames('Heavyweight').includes('Alex Pereira'), 'Alex Pereira eleg�
 assert.ok(poolNames('Lightweight').includes('Diego Lopes'), 'Diego Lopes elegível no leve');
 assert.ok(results.some(r => r.othersPct > 5), 'pool largo deveria deixar massa fora do Top 3');
 assert.ok(results.some(r => r.surprise && r.surprise.pct > 1), 'caminho de zebra sem massa real');
+assert.ok(results.some(r => r.cadenceShape > 5),
+  'nenhuma divisão passou do teto antigo de shape=5; shrinkage não liberou a cadência');
+assert.ok(results.some(r => r.vacancyEventsPerSim > r.forcedVacancyEventsPerSim),
+  'vacância aleatória reaplicável sem massa');
 
 /* Disputas 2027: upcoming.json vem com title=false em tudo. Campeão x
    ranqueado elegível infere disputa linear; next recíproco sem data vira
@@ -164,7 +299,10 @@ assert.equal(spec.forecast.length, 11);
 assert.equal(spec.layout, 'complete');
 assert.ok(Array.isArray(spec.footer) && spec.footer.join(' ').includes('Cinturão linear'));
 assert.ok(spec.methodology.includes('temperatura 1,08'));
-assert.ok(spec.forecast.every(d => d.candidates.length >= 1 && d.candidates.length <= 3 &&
+assert.ok(spec.methodology.includes('whr_eff'));
+assert.ok(spec.methodology.includes('shrinkage'));
+assert.ok(spec.methodology.includes('expirando'));
+assert.ok(spec.forecast.every(d => d.candidates.length >= 1 && d.candidates.length <= 3 && d.header.length <= 20 &&
   d.candidates.every(c => c.reason && Number.isInteger(c.pct))));
 assert.ok(spec.forecast.every(d => d.candidates.reduce((s,c)=>s+c.pct,0) + d.othersPct + d.vacantPct === 100));
 assert.ok(!/\d+[,.]\d+%/.test(XEXP.csvOf(spec)), 'CSV com percentual decimal');
@@ -199,6 +337,10 @@ assert.equal(canvasF.width, 1080);
 assert.equal(canvasF.height, 1350, 'PNG social feminino deve ser 1080x1350');
 assert.ok(drawnText.some(t => t.includes('Outros')));
 assert.ok(drawnText.some(t => t.includes('Vago')));
+assert.ok(drawnText.includes('Disputa anunciada'), 'PNG social sem header curto de disputa anunciada');
+assert.ok(drawnText.includes('Eliminatória 23/01'), 'PNG social sem header curto de eliminatória');
+assert.ok(!drawnText.some(t => t.includes('Eliminatória marcada 23/01') || t.includes('Disputa anunciada sem data')),
+  'PNG social com header longo antigo');
 assert.ok(!drawnText.some(t => /\d+[,.]\d+%/.test(t)), 'PNG com percentual decimal');
 
 /* Render da rota: loading primeiro, depois os 11 cards com exportação. */
@@ -211,6 +353,11 @@ assert.ok(mainEl.innerHTML.includes('data-xk="forecast-m"'));
 assert.ok(mainEl.innerHTML.includes('data-xk="forecast-f"'));
 assert.ok(mainEl.innerHTML.includes('Excluídos por roster/divisão'));
 assert.ok(mainEl.innerHTML.includes('softmax ortogonal'));
+assert.ok(mainEl.innerHTML.includes('WHR efetivo'));
+assert.ok(mainEl.innerHTML.includes('formSd=clamp'));
+assert.ok(mainEl.innerHTML.includes('shrinkage para a cadência pooled'));
+assert.ok(mainEl.innerHTML.includes('não disputa cinturão vago de novo na temporada'));
+assert.ok(mainEl.innerHTML.includes('expirando após disputar cinturão ou perder'));
 assert.ok(mainEl.innerHTML.includes('estado Vago explícito'));
 assert.ok(mainEl.innerHTML.includes('Percentuais inteiros'));
 assert.ok(mainEl.innerHTML.includes('1080×1350'));
