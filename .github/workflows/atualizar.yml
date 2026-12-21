@@ -37,7 +37,7 @@ jobs:
           ev_p, fg_p, mt_p = DATA / "events.json", DATA / "fights.json", DATA / "meta.json"
           evs = {e["id"]: e for e in json.loads(ev_p.read_text("utf-8"))} if ev_p.exists() else {}
           if "cbf69fa846c7e3ee" not in evs or "402ea3b5ee233852" not in evs or "110404b505fb562c" not in evs:
-              base = "https://raw.githubusercontent.com/joaogbbss/ufc-sumula/a6ff130/data"
+              base = "https://raw.githubusercontent.com/ledger-editor/ufc-sumula/a6ff130/data"
               old_evs = json.loads(urllib.request.urlopen(f"{base}/events.json", timeout=30).read().decode("utf-8"))
               old_fgs = json.loads(urllib.request.urlopen(f"{base}/fights.json", timeout=60).read().decode("utf-8"))
               fgs = {f["id"]: f for f in json.loads(fg_p.read_text("utf-8"))} if fg_p.exists() else {}
@@ -57,13 +57,23 @@ jobs:
               print(f"Restaurados eventos de novembro: total={len(evs)} eventos, {len(fgs)} lutas.")
           PY
       - run: python scraper.py --max-minutes 320
+      # Ordem por dependência (sem ciclo):
+      #   enrich_external lê fights/fighters do scraper, reconstrói o Elo
+      #     pré-luta via analytics.load_fights()/run_elo() (não lê
+      #     analytics.json) e grava fighters.json enriquecido (DOB, país,
+      #     roster), market.json, ufc_rankings.json e roster.json;
+      #   analytics lê esse fighters.json enriquecido (idade/physDecay,
+      #     país) e grava analytics/decisions/live/cards/validation —
+      #     falha crítica sai != 0, o job para e nada é commitado;
+      #   build_web_data lê decisions.json do analytics;
+      #   extras lê cards.json do analytics e fighters.json do enrich.
+      - name: Integrar bases externas (Odds, Ranking Oficial UFC, Perfis)
+        run: python enrich_external.py
       - name: Gerar análises (data/analytics.json)
         run: python analytics.py
       - name: Gerar arquivos web particionados (índice, chunks, pré-agregados)
         if: hashFiles('build_web_data.py') != ''
         run: python build_web_data.py
-      - name: Integrar bases externas (Odds, Ranking Oficial UFC, Perfis)
-        run: python enrich_external.py
       - name: Extras
         run: python extras.py
       - name: Validar integridade dos dados
