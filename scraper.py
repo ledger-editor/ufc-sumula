@@ -433,7 +433,7 @@ def fill_bio(d):
 
 # ---------- Wikidata (API JSON aberta): só com nome exato + ano de nascimento + evidência de MMA ----------
 WD_API = "https://www.wikidata.org/w/api.php"
-WD_HEADERS = {"User-Agent": "SumulaUFC/1.0 (https://github.com/joaogbbss/ufc-sumula; enriquecimento com dados verificados)"}
+WD_HEADERS = {"User-Agent": "SumulaUFC/1.0 (https://github.com/ledger-editor/ufc-sumula; enriquecimento com dados verificados)"}
 WD = {"props": None, "labels": {}}
 ARTS = {"brazilian jiu jitsu": "Brazilian Jiu-Jitsu", "sambo": "Sambo", "freestyle wrestling": "Freestyle Wrestling", "greco roman wrestling": "Greco-Roman Wrestling",
         "amateur wrestling": "Amateur Wrestling", "judo": "Judo", "muay thai": "Muay Thai", "kickboxing": "Kickboxing", "boxing": "Boxing", "karate": "Karate", "taekwondo": "Taekwondo"}

@@ -976,7 +976,7 @@ function shareEventPoster() {
 
   x.textAlign = 'center';
   x.fillStyle = '#9e8e77'; x.font = `600 21px ${FB}`;
-  x.fillText('joaogbbss.github.io/ufc-sumula · #/jogos/matchmaker', 540, H - 56);
+  x.fillText('ledger-editor.github.io/ufc-sumula · #/jogos/matchmaker', 540, H - 56);
 
   c.toBlob(b => {
     if (!b) return;

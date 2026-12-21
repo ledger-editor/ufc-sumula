@@ -26,7 +26,7 @@ from pathlib import Path
 import requests
 
 DATA = Path("data")
-H = {"User-Agent": "SumulaUFC/2.0 (https://github.com/joaogbbss/ufc-sumula)"}
+H = {"User-Agent": "SumulaUFC/2.0 (https://github.com/ledger-editor/ufc-sumula)"}
 TT_BASE = "https://raw.githubusercontent.com/rfordatascience/tidytuesday/main/data/2026/2026-07-07"
 
 # Mapeamento de nomes históricos / casada / apelidos para o nome em fighters.json (ufcstats)
