@@ -6,7 +6,7 @@ import { S, T } from './state.js';
    1) XEXP.reg(chave, () => spec) + <span class="xbar" data-xk="chave"></span>   (dados completos do módulo)
    2) qualquer <h2> ganha a barra sozinha e o conteúdo vem do DOM (tabelas .tb, linhas .sr/.h, cards .rk, texto)
    3) qualquer lista com 3+ cards .rk ganha a barra sozinha
-   spec = {kind: 'rank'|'table'|'text'|'fighter', title, sub, file, cols, rows, rank, lines, fighter}                  */
+   spec = {kind: 'rank'|'table'|'text'|'fighter'|'forecast', title, sub, file, cols, rows, rank, lines, fighter, layout, group, footer, methodology, forecast}                  */
 export const XEXP = window.XEXP = (function () {
   const REG = {}, GD = '#f5c518', BGC = '#090a0d', TX = '#eef1f6', MU = '#8b94a5', S1 = '#12151c', S2 = '#1a1d25', CB = '#4aa3ff', WIN = '#3ddc84', LOSS = '#ff5d5d';
   const FD = '"Big Shoulders Display", Impact, "Arial Narrow", sans-serif', FB = 'Archivo, Arial, sans-serif', W = 1080, PAD = 56;
@@ -66,9 +66,279 @@ export const XEXP = window.XEXP = (function () {
   function trunc(x, t, mw) { t = clean(t); if (x.measureText(t).width <= mw) return t; while (t.length > 1 && x.measureText(t + '…').width > mw) t = t.slice(0, -1); return t + '…'; }
   const loadImg = src => new Promise(res => { if (!src) return res(null); const i = new Image(); i.crossOrigin = 'anonymous'; i.referrerPolicy = 'no-referrer'; const t = setTimeout(() => res(null), 3500); i.onload = () => { clearTimeout(t); res(i); }; i.onerror = () => { clearTimeout(t); res(null); }; i.src = src; });
 
+  /* ---------- Prognóstico de campeões (kind 'forecast', spec v2.1) ----------
+     layout 'complete': altura variável, 2 colunas, leitura completa.
+     layout 'social': exatamente 1080×1350 (4:5); masculino 8 divisões em
+     2×4, feminino 3 divisões em coluna única + resumo metodológico.
+     Percentuais chegam inteiros de forecast.js; intPct/pctClean garantem
+     que nenhum percentual saia com casa decimal mesmo se vier float. */
+  const intPct = v => (v == null || !isFinite(+v)) ? '—' : Math.round(+v) + '%';
+  const pctClean = t => clean(t).replace(/(\d+)[.,](\d+)\s*%/g, (_, a, b) => Math.round(parseFloat(a + '.' + b)) + '%');
+  const wrapCap = (x, t, mw, max) => { const ls = wrapT(x, pctClean(t), mw); if (ls.length <= max) return ls; return [...ls.slice(0, max - 1), trunc(x, ls.slice(max - 1).join(' '), mw)]; };
+  const candTag = c => {
+    let main = pctClean(c.tag || c.reason || '');
+    if (c.isChamp) main = main.replace(/^(campe[ãa]o|champion)\b[\s·:—-]*/i, '');
+    const bits = [];
+    if (c.isChamp) bits.push(T('champion', 'campeão'));
+    if (c.rank != null && c.rank !== '' && !main.includes('#' + c.rank)) bits.push('#' + c.rank);
+    if (main) bits.push(main);
+    return bits.join(' · ');
+  };
+  const shortDate = d => { const s = clean(d), m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s); return m ? `${m[3]}/${m[2]}` : s; };
+  const schedKind = f => f.announced ? T('Announced title bout', 'Disputa anunciada')
+    : f.kind === 'title' ? T('Booked title bout', 'Disputa marcada')
+    : f.kind === 'eliminator' ? T('Booked eliminator', 'Eliminatória marcada') : T('Contender', 'Contender');
+  const schedWhen = f => f.announced || !f.date ? T('no date yet', 'sem data') : shortDate(f.date);
+  const excludedOf = d => { const t = pctClean(d.excludedText || ''); return (!t || t === '—' || t === '-') ? T('none', 'nenhum') : t; };
+  const champVacant = d => /^(vago|vacant)$/i.test(clean(d.champName || ''));
+  const metaText = d => [ // social: excluídos só com nomes (sem motivos), discreto e cabendo em 2 linhas
+    ...(champVacant(d) ? [] : [`${T('Champion retains', 'Campeão mantém')} ${intPct(d.champPct)}`]),
+    `${T('Others', 'Outros')} ${intPct(d.othersPct)}`,
+    `${T('Vacant', 'Vago')} ${intPct(d.vacantPct)}`,
+    `${T('Roster-out', 'Fora do roster')}: ${excludedOf(d).replace(/\s*\([^)]*\)/g, '')}`,
+  ].join(' · ');
+  const schedShort = d => (d.scheduled && d.scheduled.length)
+    ? `${schedKind(d.scheduled[0])} ${schedWhen(d.scheduled[0])}${d.scheduled.length > 1 ? ' +' + (d.scheduled.length - 1) : ''}`
+    : T('No booked bout', 'Sem disputa marcada');
+  function drawAvatar(x, img, name, X, Y, size) {
+    oct(x, X, Y, size, size, Math.round(size * .22)); x.fillStyle = GD; x.fill();
+    x.save(); oct(x, X + 3, Y + 3, size - 6, size - 6, Math.round(size * .2)); x.clip();
+    x.fillStyle = S1; x.fillRect(X, Y, size, size);
+    // iniciais primeiro: se a foto falhar (CORS/rede) ou drawImage lançar, o fallback já está desenhado
+    x.fillStyle = TX; x.font = `900 ${Math.round(size * .38)}px ${FD}`; x.textAlign = 'center';
+    x.fillText(String(name || '?').split(/\s+/).map(w => w[0]).slice(0, 2).join('').toUpperCase(), X + size / 2, Y + size * .66);
+    if (img && img.naturalWidth) {
+      try { const inner = size - 6, s = Math.max(inner / img.naturalWidth, inner / img.naturalHeight), dw = img.naturalWidth * s, dh = img.naturalHeight * s;
+        x.drawImage(img, X + 3 + (inner - dw) / 2, Y + 3 + (inner - dh) / 2, dw, dh); } catch (e) {}
+    }
+    x.restore();
+  }
+  async function forecastPhotos(divisions) {
+    const srcs = [...new Set(divisions.flatMap(d => (d.candidates || []).map(c => c.photo).filter(Boolean)))];
+    const map = new Map();
+    await Promise.all(srcs.map(async s => map.set(s, await loadImg(s)))); // loadImg devolve null em erro/CORS/timeout → iniciais
+    return map;
+  }
+  function forecastFooterLines(spec) {
+    const raw = Array.isArray(spec.footer) ? spec.footer : String(spec.footer || '').split('\n');
+    const lines = raw.map(pctClean).filter(Boolean);
+    return lines.length ? lines : [T(
+      'Linear champion on Dec 31 · Others/Vacant included · roster-excluded names listed per division.',
+      'Campeão linear em 31/12 · Outros/Vago incluídos · excluídos por roster listados por divisão.')];
+  }
+  async function planForecast(spec) {
+    const divisions = Array.isArray(spec.forecast) ? spec.forecast : [];
+    const social = (spec.layout || (spec.group ? 'social' : 'complete')) === 'social';
+    const photos = await forecastPhotos(divisions);
+    const m = scratch(), ops = [], add = f => ops.push(f);
+    const pad = social ? 44 : PAD, iw = W - 2 * pad;
+
+    /* cabeçalho */
+    let titleSize = social ? 52 : 66;
+    m.font = `900 ${titleSize}px ${FD}`;
+    let titleLines = wrapT(m, String(spec.title || '').toUpperCase(), iw);
+    if (social && titleLines.length > 2) { titleSize = 46; m.font = `900 ${titleSize}px ${FD}`; titleLines = wrapT(m, String(spec.title || '').toUpperCase(), iw); }
+    titleLines = wrapCap(m, String(spec.title || '').toUpperCase(), iw, social ? 2 : 3);
+    const titleLH = Math.round(titleSize * 1.04);
+    m.font = `500 ${social ? 21 : 25}px ${FB}`;
+    const subLines = spec.sub ? wrapCap(m, spec.sub, iw, social ? 2 : 3) : [];
+    const subLH = social ? 27 : 32;
+    let cy = social ? 40 : 54;
+    const brandY = cy + 24; cy += 36;
+    const titleY = cy; cy += titleLines.length * titleLH + 8;
+    const subY = cy; if (subLines.length) cy += subLines.length * subLH + 8;
+    const headerBottom = cy + 18;
+    add((x, Y) => {
+      x.fillStyle = GD; x.font = `900 34px ${FD}`; x.textAlign = 'left'; x.fillText('SÚMULA UFC', pad, Y + brandY);
+      x.fillStyle = MU; x.font = `600 22px ${FB}`; x.textAlign = 'right';
+      x.fillText(new Date().toLocaleDateString(S.pt ? 'pt-BR' : 'en-US'), W - pad, Y + brandY);
+      x.fillStyle = TX; x.font = `900 ${titleSize}px ${FD}`; x.textAlign = 'left';
+      titleLines.forEach((l, i) => x.fillText(l, pad, Y + titleY + Math.round(titleSize * .88) + i * titleLH));
+      x.fillStyle = MU; x.font = `500 ${social ? 21 : 25}px ${FB}`;
+      subLines.forEach((l, i) => x.fillText(l, pad, Y + subY + (social ? 20 : 24) + i * subLH));
+      x.fillStyle = GD; x.fillRect(pad, Y + headerBottom - 12, 140, 6);
+    });
+
+    /* rodapé obrigatório (spec.footer): nunca truncado, só quebrado em linhas */
+    let footLH = social ? 22 : 25, footSize = social ? 17 : 19;
+    m.font = `500 ${footSize}px ${FB}`;
+    let footLines = forecastFooterLines(spec).flatMap(l => wrapT(m, l, iw));
+    if (social && footLines.length > 5) { footSize = 15; footLH = 19; m.font = `500 ${footSize}px ${FB}`; footLines = forecastFooterLines(spec).flatMap(l => wrapT(m, l, iw)); }
+    const footH = 24 + footLines.length * footLH + 20;
+    const drawFooter = top => add((x, Y) => {
+      const yy = Y + top;
+      x.fillStyle = 'rgba(245,197,24,.55)'; x.fillRect(pad, yy, iw, 2);
+      x.textAlign = 'left'; x.fillStyle = MU; x.font = `500 ${footSize}px ${FB}`;
+      footLines.forEach((l, i) => x.fillText(l, pad, yy + 24 + i * footLH));
+      const by = yy + 24 + footLines.length * footLH + 10;
+      x.fillStyle = GD; x.font = `800 19px ${FD}`; x.fillText('SÚMULA UFC', pad, by);
+      x.textAlign = 'right'; x.fillStyle = MU; x.font = `600 17px ${FB}`;
+      x.fillText(typeof location !== 'undefined' ? location.host : '', W - pad, by);
+    });
+    const cardShell = (x, X, Y, w, h) => {
+      x.fillStyle = S1; x.fillRect(X, Y, w, h);
+      x.strokeStyle = 'rgba(245,197,24,.45)'; x.lineWidth = 2; x.strokeRect(X, Y, w, h);
+      x.fillStyle = GD; x.fillRect(X, Y, w, 5);
+    };
+    const divHead = (x, d, X, Y, w, rightText, rightW, bigRight) => {
+      x.textAlign = 'left'; x.fillStyle = GD; x.font = `800 21px ${FD}`;
+      x.fillText(trunc(x, `${d.kg} KG · ${String(d.division || '').toUpperCase()}`, w - 32 - rightW), X + 16, Y + 32);
+      x.textAlign = 'right'; x.fillStyle = bigRight ? GD : MU; x.font = bigRight ? `900 34px ${FD}` : `600 14px ${FB}`;
+      x.fillText(trunc(x, rightText, rightW), X + w - 16, Y + (bigRight ? 38 : 30));
+    };
+
+    if (social) {
+      const H = 1350, footerTop = H - 36 - footH;
+      const female = spec.group === 'F' || (!spec.group && divisions.length <= 3);
+      /* resumo metodológico: só no feminino (masculino usa o espaço pras 8 divisões) */
+      let methLines = [], methH = 0;
+      if (female) {
+        const meth = pctClean(spec.methodology || '') || T(
+          'Quick read: photo, whole-number chance and statistical reason beside each candidate; Others, Vacant and roster-excluded names appear in every division.',
+          'Leitura rápida: foto, percentual inteiro e motivo estatístico ao lado de cada candidato; Outros, Vago e excluídos por roster aparecem em cada divisão.');
+        m.font = `500 18px ${FB}`; methLines = wrapCap(m, meth, iw - 28, 5);
+        methH = 16 + 24 + methLines.length * 24 + 12;
+      }
+      const bodyTop = headerBottom + 14;
+      const bodyBottom = footerTop - 14 - (methH ? methH + 12 : 0);
+      const cols = female ? 1 : 2, rows = Math.max(1, Math.ceil(divisions.length / cols)), gap = 12;
+      const cardW = (iw - (cols - 1) * gap) / cols;
+      const cardH = (bodyBottom - bodyTop - (rows - 1) * gap) / rows;
+      divisions.forEach((d, di) => {
+        const X0 = pad + (di % cols) * (cardW + gap), Y0 = bodyTop + Math.floor(di / cols) * (cardH + gap);
+        const cands = (d.candidates || []).slice(0, 3);
+        add((x, Y) => {
+          const yy = Y + Y0;
+          cardShell(x, X0, yy, cardW, cardH);
+          divHead(x, d, X0, yy, cardW, schedShort(d), female ? 300 : 168);
+          const metaH = 36, candTop = yy + 42, candH = cardH - 42 - metaH - 6;
+          if (female) {
+            const colGap = 16, colW = (cardW - 32 - (cands.length - 1) * colGap) / Math.max(1, cands.length);
+            cands.forEach((c, ci) => {
+              const cx = X0 + 16 + ci * (colW + colGap), photo = Math.min(58, candH - 6), tx = cx + photo + 10, tw = colW - photo - 10;
+              drawAvatar(x, c.photo ? photos.get(c.photo) : null, c.name, cx, candTop, photo);
+              x.textAlign = 'left'; x.fillStyle = TX; x.font = `800 23px ${FD}`;
+              wrapCap(x, `${ci === 0 ? '★ ' : ''}${String(c.name || '').toUpperCase()}`, tw, 2)
+                .forEach((l, i) => x.fillText(l, tx, candTop + 24 + i * 25));
+              x.fillStyle = ci === 0 ? GD : TX; x.font = `900 32px ${FD}`;
+              x.fillText(intPct(c.pct), tx, candTop + 86);
+              x.fillStyle = MU; x.font = `500 16px ${FB}`;
+              wrapCap(x, candTag(c), tw, 2).forEach((l, i) => x.fillText(l, tx, candTop + 110 + i * 20));
+            });
+          } else {
+            const rowH = candH / Math.max(1, cands.length), photo = Math.min(40, rowH - 6);
+            cands.forEach((c, ci) => {
+              const ry = candTop + ci * rowH;
+              if (ci) { x.strokeStyle = 'rgba(255,255,255,.08)'; x.lineWidth = 1; x.beginPath(); x.moveTo(X0 + 16, ry - 3); x.lineTo(X0 + cardW - 16, ry - 3); x.stroke(); }
+              drawAvatar(x, c.photo ? photos.get(c.photo) : null, c.name, X0 + 16, ry + 3, photo);
+              const tx = X0 + 16 + photo + 10, tw = cardW - 32 - photo - 10 - 62;
+              x.textAlign = 'left'; x.fillStyle = TX; const tight = rowH < 42;
+              x.font = `800 ${tight ? 18 : 21}px ${FD}`;
+              x.fillText(trunc(x, `${ci === 0 ? '★ ' : ''}${String(c.name || '').toUpperCase()}`, tw), tx, ry + (tight ? 17 : 20));
+              x.fillStyle = MU; x.font = `500 ${tight ? 14 : 15}px ${FB}`;
+              x.fillText(trunc(x, candTag(c), tw), tx, ry + (tight ? 34 : 39));
+              x.textAlign = 'right'; x.fillStyle = ci === 0 ? GD : TX; x.font = `900 ${tight ? 24 : 27}px ${FD}`;
+              x.fillText(intPct(c.pct), X0 + cardW - 16, ry + (tight ? 27 : 30));
+            });
+          }
+          x.textAlign = 'left'; x.fillStyle = MU; x.font = `500 14px ${FB}`;
+          wrapCap(x, metaText(d), cardW - 32, 2).forEach((l, i) => x.fillText(l, X0 + 16, yy + cardH - 28 + i * 17));
+        });
+      });
+      if (methH) {
+        const methTop = footerTop - 14 - methH;
+        add((x, Y) => {
+          const yy = Y + methTop;
+          x.fillStyle = 'rgba(255,255,255,.04)'; x.fillRect(pad, yy, iw, methH);
+          x.fillStyle = GD; x.fillRect(pad, yy, 5, methH);
+          x.textAlign = 'left'; x.font = `800 19px ${FD}`;
+          x.fillText(T('HOW TO READ THIS FORECAST', 'COMO LER ESTE PROGNÓSTICO'), pad + 16, yy + 32);
+          x.fillStyle = '#cfd5e0'; x.font = `500 18px ${FB}`;
+          methLines.forEach((l, i) => x.fillText(l, pad + 16, yy + 58 + i * 24));
+        });
+      }
+      drawFooter(footerTop);
+      return {h: H, ops};
+    }
+
+    /* completo: altura variável conforme o conteúdo de cada divisão */
+    const gap = 18, cardW = (iw - gap) / 2;
+    const schedFull = d => (d.scheduled && d.scheduled.length)
+      ? d.scheduled.map(f => `${schedKind(f)}: ${f.aName} × ${f.bName} · ${schedWhen(f)}`).join(' | ')
+      : `${T('No booked title bout', 'Sem disputa marcada')} · ~${Math.round(+d.expectedBouts || 0)} ${T('expected', 'esperadas')}`;
+    const metaFull = d => [
+      champVacant(d) ? T('Title vacant', 'Título vago') : `${T('Champion', 'Campeão')}: ${d.champName} · ${T('retains', 'mantém')} ${intPct(d.champPct)}`,
+      `${T('Others', 'Outros')} ${intPct(d.othersPct)} · ${T('Vacant', 'Vago')} ${intPct(d.vacantPct)}`,
+      `~${Math.round(+d.expectedBouts || 0)} ${T('title bouts expected', 'disputas esperadas')}`,
+    ].join(' · ');
+    const prep = divisions.map(d => {
+      m.font = `600 17px ${FB}`; const sched = wrapCap(m, schedFull(d), cardW - 36, 2);
+      m.font = `600 16px ${FB}`; const meta = wrapCap(m, metaFull(d), cardW - 36, 2);
+      m.font = `500 15px ${FB}`; const excl = wrapCap(m, `${T('Excluded by roster/division', 'Excluídos por roster/divisão')}: ${excludedOf(d)}`, cardW - 36, 3);
+      const cands = d.candidates || [];
+      return {d, sched, meta, excl, cands, h: 46 + sched.length * 21 + 8 + cands.length * 78 + 12 + meta.length * 21 + excl.length * 20 + 16};
+    });
+    let y = headerBottom + 16;
+    for (let r = 0; r < prep.length; r += 2) {
+      const rowH = Math.max(prep[r].h, prep[r + 1] ? prep[r + 1].h : 0), rowY = y;
+      prep.slice(r, r + 2).forEach((p, ci) => {
+        const X0 = pad + ci * (cardW + gap), d = p.d;
+        add((x, Y) => {
+          const yy = Y + rowY;
+          cardShell(x, X0, yy, cardW, rowH);
+          divHead(x, d, X0, yy, cardW, p.cands[0] ? intPct(p.cands[0].pct) : '—', 92, true);
+          x.textAlign = 'right'; x.fillStyle = MU; x.font = `700 13px ${FB}`;
+          x.fillText(T('FAVORITE', 'FAVORITO'), X0 + cardW - 18, yy + 50);
+          x.textAlign = 'left'; x.fillStyle = MU; x.font = `600 17px ${FB}`;
+          p.sched.forEach((l, i) => x.fillText(l, X0 + 18, yy + 58 + i * 21));
+          const candTop = yy + 46 + p.sched.length * 21 + 8;
+          p.cands.forEach((c, i) => {
+            const ry = candTop + i * 78;
+            if (i) { x.strokeStyle = 'rgba(255,255,255,.08)'; x.lineWidth = 1; x.beginPath(); x.moveTo(X0 + 18, ry - 5); x.lineTo(X0 + cardW - 18, ry - 5); x.stroke(); }
+            drawAvatar(x, c.photo ? photos.get(c.photo) : null, c.name, X0 + 18, ry + 4, 54);
+            const tx = X0 + 84, tw = cardW - 84 - 18 - 72;
+            x.textAlign = 'left'; x.fillStyle = TX; x.font = `800 24px ${FD}`;
+            x.fillText(trunc(x, `${i === 0 ? '★ ' : ''}${String(c.name || '').toUpperCase()}`, tw), tx, ry + 24);
+            x.fillStyle = MU; x.font = `500 17px ${FB}`;
+            wrapCap(x, candTag(c), tw, 2).forEach((l, j) => x.fillText(l, tx, ry + 46 + j * 20));
+            x.textAlign = 'right'; x.fillStyle = i === 0 ? GD : TX; x.font = `900 30px ${FD}`;
+            x.fillText(intPct(c.pct), X0 + cardW - 18, ry + 32);
+            x.fillStyle = S2; x.fillRect(tx, ry + 70, tw, 5);
+            x.fillStyle = GD; x.fillRect(tx, ry + 70, Math.max(4, tw * Math.min(1, Math.max(0, (+c.pct || 0) / 100))), 5);
+          });
+          let my = candTop + p.cands.length * 78 + 24;
+          x.textAlign = 'left'; x.fillStyle = '#cfd5e0'; x.font = `600 16px ${FB}`;
+          p.meta.forEach(l => { x.fillText(l, X0 + 18, my); my += 21; });
+          x.fillStyle = MU; x.font = `500 15px ${FB}`;
+          p.excl.forEach(l => { x.fillText(l, X0 + 18, my); my += 20; });
+        });
+      });
+      y = rowY + rowH + gap;
+    }
+    if (spec.methodology) {
+      m.font = `500 19px ${FB}`;
+      const methLines = wrapT(m, pctClean(spec.methodology), iw - 32);
+      const methH = 16 + 26 + methLines.length * 25 + 14, methTop = y + 2;
+      add((x, Y) => {
+        const yy = Y + methTop;
+        x.fillStyle = 'rgba(255,255,255,.04)'; x.fillRect(pad, yy, iw, methH);
+        x.fillStyle = GD; x.fillRect(pad, yy, 5, methH);
+        x.textAlign = 'left'; x.font = `800 20px ${FD}`;
+        x.fillText(T('METHODOLOGY', 'METODOLOGIA'), pad + 16, yy + 34);
+        x.fillStyle = '#cfd5e0'; x.font = `500 19px ${FB}`;
+        methLines.forEach((l, i) => x.fillText(l, pad + 16, yy + 62 + i * 25));
+      });
+      y = methTop + methH;
+    }
+    const footerTop = y + 20;
+    drawFooter(footerTop);
+    return {h: footerTop + footH + 44, ops};
+  }
+
   async function plan(spec) {
     const m = scratch(), ops = []; let y = 0; const IW = W - 2 * PAD;
     const add = f => ops.push(f);
+    if (spec.kind === 'forecast') return planForecast(spec);
     // cabeçalho
     y = 96; add((x, Y) => { x.fillStyle = GD; x.font = `900 34px ${FD}`; x.textAlign = 'left'; x.fillText('SÚMULA UFC', PAD, Y + 20); x.fillStyle = MU; x.font = `600 22px ${FB}`; x.textAlign = 'right'; x.fillText(new Date().toLocaleDateString(S.pt ? 'pt-BR' : 'en-US'), W - PAD, Y + 20); });
     m.font = `900 66px ${FD}`; const tl = wrapT(m, String(spec.title || '').toUpperCase(), IW).slice(0, 3), ty = y;
@@ -98,75 +368,6 @@ export const XEXP = window.XEXP = (function () {
       if (f.hi && f.hi.length) { const y3 = y; add((x, Y) => { x.fillStyle = GD; x.font = `800 26px ${FD}`; x.textAlign = 'left'; x.fillText(T('CAREER HIGHLIGHTS', 'DESTAQUES DA CAMPANHA'), PAD, Y + y3 + 20); }); y += 38; f.hi.slice(0, 5).forEach(h => { const y4 = y; add((x, Y) => { x.textAlign = 'left'; x.fillStyle = MU; x.font = `600 22px ${FB}`; x.fillText(h.k, PAD, Y + y4 + 22); x.fillStyle = TX; x.font = `600 24px ${FB}`; x.fillText(trunc(x, h.v, IW - 300), PAD + 280, Y + y4 + 22); }); y += 36; }); y += 14; }
       sect(T('Striking signature', 'Assinatura de golpes'), (f.sig || []).map(s => [s[0], 0, s[1]]), it => Math.round(it[2] * 100) + '%');
       sect(T('Cardio: strikes per round', 'Cardio: golpes por round'), (f.cardio || []).map(s => [s[0], 0, s[2], CB]), it => String((f.cardio.find(c => c[0] === it[0]) || [])[1]));
-    }
-    else if (body === 'forecast') {
-      const divisions = spec.forecast || [];
-      const photos = new Map();
-      await Promise.all(divisions.flatMap(d => d.candidates.map(async c => {
-        if (c.photo && !photos.has(c.photo)) photos.set(c.photo, await loadImg(c.photo));
-      })));
-      const gap = 18, cardW = (IW - gap) / 2, cardH = 392, top = y;
-      const drawAvatar = (x, img, name, X, Y, size) => {
-        oct(x, X, Y, size, size, Math.round(size * .22));
-        x.fillStyle = GD; x.fill();
-        x.save();
-        oct(x, X + 3, Y + 3, size - 6, size - 6, Math.round(size * .2));
-        x.clip();
-        x.fillStyle = S1; x.fillRect(X, Y, size, size);
-        if (img) {
-          try { x.drawImage(img, X + 3, Y + 3, size - 6, size - 6); } catch (e) {}
-        } else {
-          x.fillStyle = TX; x.font = `900 ${Math.round(size * .38)}px ${FD}`; x.textAlign = 'center';
-          x.fillText(String(name || '?').split(/\s+/).map(w => w[0]).slice(0, 2).join('').toUpperCase(), X + size / 2, Y + size * .66);
-        }
-        x.restore();
-      };
-      divisions.forEach((d, di) => {
-        const col = di % 2, row = Math.floor(di / 2);
-        const X0 = PAD + col * (cardW + gap), Y0 = top + row * (cardH + gap);
-        add((x, Y) => {
-          const yy = Y + Y0;
-          x.fillStyle = S1; x.fillRect(X0, yy, cardW, cardH);
-          x.strokeStyle = 'rgba(245,197,24,.45)'; x.lineWidth = 2; x.strokeRect(X0, yy, cardW, cardH);
-          x.fillStyle = GD; x.fillRect(X0, yy, cardW, 5);
-          x.textAlign = 'left'; x.fillStyle = GD; x.font = `800 20px ${FD}`;
-          x.fillText(trunc(x, `${d.kg} KG · ${String(d.division).toUpperCase()}`, cardW - 118), X0 + 18, yy + 34);
-          x.fillStyle = MU; x.font = `600 17px ${FB}`;
-          const kind = f => f.kind === 'title' ? T('Title', 'Cinturão') : f.kind === 'eliminator' ? T('Eliminator', 'Eliminatória') : T('Contender', 'Contender');
-          const sched = d.scheduled && d.scheduled.length
-            ? d.scheduled.map(f => `${kind(f)}: ${f.aName} × ${f.bName} · ${f.date}`).join(' | ')
-            : T(`No booked title bout · ~${d.expectedBouts.toFixed(1)} expected`, `Sem disputa marcada · ~${String(d.expectedBouts.toFixed(1)).replace('.', ',')} esperadas`);
-          wrapT(x, sched, cardW - 36).slice(0, 2).forEach((l, i) => x.fillText(l, X0 + 18, yy + 59 + i * 21));
-          x.textAlign = 'right'; x.fillStyle = GD; x.font = `900 34px ${FD}`;
-          x.fillText(d.candidates[0] ? `${d.candidates[0].pct.toFixed(1).replace('.', S.pt ? ',' : '.')}%` : '—', X0 + cardW - 18, yy + 38);
-          x.fillStyle = MU; x.font = `700 14px ${FB}`;
-          x.fillText(T('FAVORITE', 'FAVORITO'), X0 + cardW - 18, yy + 58);
-
-          d.candidates.slice(0, 3).forEach((c, ci) => {
-            const cy = yy + 100 + ci * 70;
-            if (ci) { x.strokeStyle = 'rgba(255,255,255,.08)'; x.lineWidth = 1; x.beginPath(); x.moveTo(X0 + 18, cy - 9); x.lineTo(X0 + cardW - 18, cy - 9); x.stroke(); }
-            drawAvatar(x, c.photo ? photos.get(c.photo) : null, c.name, X0 + 18, cy, 46);
-            x.textAlign = 'left'; x.fillStyle = TX; x.font = `800 23px ${FD}`;
-            x.fillText(trunc(x, `${ci === 0 ? '★ ' : ''}${String(c.name).toUpperCase()}${c.isChamp ? ' · ' + T('CHAMPION', 'CAMPEÃO') : ''}`, cardW - 164), X0 + 76, cy + 21);
-            x.fillStyle = MU; x.font = `500 17px ${FB}`;
-            wrapT(x, c.reason || '', cardW - 164).slice(0, 2).forEach((l, i) => x.fillText(l, X0 + 76, cy + 42 + i * 19));
-            x.textAlign = 'right'; x.fillStyle = GD; x.font = `900 27px ${FD}`;
-            x.fillText(`${c.pct.toFixed(1).replace('.', S.pt ? ',' : '.')}%`, X0 + cardW - 18, cy + 28);
-            x.fillStyle = S2; x.fillRect(X0 + 76, cy + 64, cardW - 164, 5);
-            x.fillStyle = GD; x.fillRect(X0 + 76, cy + 64, Math.max(4, (cardW - 164) * Math.min(1, c.pct / 100)), 5);
-          });
-
-          x.textAlign = 'left'; x.fillStyle = MU; x.font = `600 16px ${FB}`;
-          const foot = `${T('Champion retains', 'Campeão mantém')}: ${d.champPct.toFixed(1).replace('.', S.pt ? ',' : '.')}% · ${T('Cadence', 'Cadência')}: ${d.cadence.toFixed(1).replace('.', S.pt ? ',' : '.')}/${T('yr', 'ano')}${d.othersPct >= .5 ? ` · ${T('Others', 'Outros')}: ${d.othersPct.toFixed(1).replace('.', S.pt ? ',' : '.')}%` : ''}`;
-          if (d.excludedText && d.excludedText !== '—') {
-            x.fillStyle = LOSS; x.font = `600 15px ${FB}`;
-            x.fillText(trunc(x, `${T('Cut by roster', 'Corte roster')}: ${d.excludedText}`, cardW - 36), X0 + 18, yy + cardH - 38);
-            x.fillStyle = MU; x.font = `600 16px ${FB}`;
-          }
-          x.fillText(trunc(x, foot, cardW - 36), X0 + 18, yy + cardH - 16);
-        });
-      });
-      y = top + Math.ceil(divisions.length / 2) * (cardH + gap) + 4;
     }
     else { // tabela
       const cols = spec.cols || [], rows = (spec.rows || []).slice(0, 22), n = cols.length || (rows[0] || []).length, tw = []; m.font = `600 22px ${FB}`;
