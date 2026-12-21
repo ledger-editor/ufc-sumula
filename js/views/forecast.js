@@ -1,12 +1,14 @@
-/* js/views/forecast.js — Prognóstico dinâmico de campeões em 31/12.
-   Monte Carlo no cliente (5.000 temporadas/divisão), sem servidor:
-   ranking oficial (S.urk), disputas marcadas (S.up), cadência histórica
-   de cinturão (S.fg) e probabilidades calibradas probs()+pbest().
+/* js/views/forecast.js — Prognóstico dinâmico de campeões em 31/12 (v2).
+   Monte Carlo no cliente (5.000 temporadas/divisão), sem servidor.
+   Elegibilidade dura por roster/divisão, pool largo (campeão + Top 10
+   oficial elegível + WHR ativo fora do Top 10), lutas marcadas relevantes,
+   cadência histórica, momentum/atividade/lesão e probabilidades
+   calibradas probs()+pbest() com incerteza de temporada.
    A semente é derivada da base/ano/divisão: a mesma base gera o mesmo
    prognóstico em recarregamentos, prints e exportações; quando o pipeline
    atualiza os dados, o resultado muda junto. */
 import { $, M, S, T, av, esc, fmt, mid, photoOf } from '../state.js';
-import { getE, isTitle, pbest, probs } from '../models.js';
+import { getE, isTitle, pbest, physDecay, probs } from '../models.js';
 import { XEXP } from '../export.js';
 
 export const FORECAST_DIVS = [
@@ -23,7 +25,11 @@ export const FORECAST_DIVS = [
   { group: 'F', kg: 52, key: "Women's Strawweight", pt: 'Peso-Palha Fem.' },
 ];
 
-const RANK_W = [0.42, 0.24, 0.15, 0.09, 0.06, 0.04];
+/* Pesos de title shot achatados: ranking é sinal, não fila.
+   #1 ainda é favorito a desafiar, mas #7-#10 e WHR fora do Top 10 têm
+   massa real quando força/momentum/atividade empurram. */
+const RANK_W = [14, 12.5, 11, 9.5, 8.5, 7.5, 6.5, 5.5, 4.5, 3.5];
+const INJURY_RE = /surgery|injury|torn|broken|orbital|\bacl\b|back|shoulder|eye|undisclosed|fracture|hernia|knee|hand|foot|rib/i;
 const N_SIM = 5000;
 const DAY = 864e5;
 const cache = new Map();
@@ -93,29 +99,85 @@ function titleCadence(divKey, now) {
   };
 }
 
-function scheduledTitles(divKey, now, targetYear) {
+/* Roster é a fonte dura de elegibilidade. Suspenso vence plantel ativo;
+   saída/aposentadoria só vence se o lutador não voltou ao plantel. Sem
+   roster_div exata da divisão, não entra — ranking oficial sozinho não
+   ressuscita quem subiu de peso, foi dispensado ou está suspenso. */
+function rosterIndex() {
+  const active = new Map(), suspended = new Set(), departures = new Map();
+  if (S.ros?.by_div) {
+    for (const [dv, info] of Object.entries(S.ros.by_div)) {
+      for (const id of info?.ids || []) active.set(mid(id), dv);
+    }
+    for (const d of S.ros.departures || []) if (d?.id) departures.set(mid(d.id), d.kind || 'released');
+    for (const x of S.ros.suspended || []) if (x?.id) suspended.add(mid(x.id));
+  } else {
+    for (const [id, f] of S.F || []) {
+      if (f?.roster === 'active' && f.roster_div) active.set(id, f.roster_div);
+      else if (f?.roster === 'suspended') suspended.add(id);
+      else if (f?.roster && f.roster !== 'active') departures.set(id, f.roster);
+    }
+  }
+  return { active, suspended, departures };
+}
+
+function eligibility(id, divKey, ros) {
+  const f = S.F.get(id);
+  if (ros.suspended.has(id) || f?.roster === 'suspended') {
+    return { ok: false, status: 'suspended', rosterDiv: ros.active.get(id) || f?.roster_div || null,
+      reason: T('suspended', 'suspenso') };
+  }
+  const rosterDiv = ros.active.get(id) || null;
+  if (rosterDiv === divKey) return { ok: true, status: 'active', rosterDiv, reason: '' };
+  if (rosterDiv) {
+    return { ok: false, status: 'active-other-division', rosterDiv,
+      reason: T(`roster in ${rosterDiv}`, `roster no ${rosterDiv}`) };
+  }
+  if (ros.departures.has(id)) {
+    const kind = ros.departures.get(id);
+    return { ok: false, status: kind, rosterDiv: null,
+      reason: kind === 'retired' ? T('retired', 'aposentado') : T('released/off roster', 'fora do roster') };
+  }
+  return { ok: false, status: f?.roster || 'former', rosterDiv: null,
+    reason: T('not on active roster', 'fora do roster ativo') };
+}
+
+const cleanNext = next => String(next || '')
+  .replace(/colspan="?\d+"?\s*\|/gi, '')
+  .replace(/\s+/g, ' ')
+  .trim();
+const hasInjurySignal = next => INJURY_RE.test(cleanNext(next));
+
+function scheduledBouts(divKey, now, targetYear) {
   const today = now.toISOString().slice(0, 10);
   const end = `${targetYear}-12-31`;
   const out = [];
   for (const ev of S.up || []) {
     if (!ev?.date || ev.date < today || ev.date > end) continue;
     for (const f of ev.fights || []) {
-      if (f.div !== divKey || !f.title || !f.a?.id || !f.b?.id) continue;
+      if (f.div !== divKey || !f.a?.id || !f.b?.id) continue;
       out.push({
         date: ev.date,
         evName: ev.name || '',
         a: mid(f.a.id), b: mid(f.b.id),
-        aName: f.a.name || '', bName: f.b.name || '',
+        aName: f.a.name || S.F.get(mid(f.a.id))?.name || '',
+        bName: f.b.name || S.F.get(mid(f.b.id))?.name || '',
+        titleFlag: !!f.title || /championship/i.test(f.tt || ''),
+        interim: /interim/i.test(f.tt || ''),
       });
     }
   }
   return out.sort((x, y) => x.date < y.date ? -1 : x.date > y.date ? 1 : 0);
 }
 
-/* Última luta e sequência atual só dos candidatos do pool. */
-function activityOf(poolIds) {
+/* Forma recente dos candidatos: última luta, sequência, últimos 5,
+   finalizações recentes e atividade em 18 meses. */
+function activityOf(poolIds, now) {
   const wanted = new Set(poolIds);
-  const info = new Map(poolIds.map(id => [id, { last: null, streak: 0 }]));
+  const info = new Map(poolIds.map(id => [id, {
+    last: null, streak: 0, recent: [], finishes5: 0, fights18: 0, titleWins: 0,
+  }]));
+  const cut18 = new Date(now.getTime() - 18 * 30.4375 * DAY).toISOString().slice(0, 10);
   const fights = [...(S.fg || [])].sort((x, y) =>
     x.date < y.date ? -1 : x.date > y.date ? 1 : (y.ord || 0) - (x.ord || 0));
   for (const f of fights) {
@@ -124,78 +186,211 @@ function activityOf(poolIds) {
     for (const [id, side] of [[ia, 'a'], [ib, 'b']]) {
       if (!wanted.has(id)) continue;
       const x = info.get(id);
+      const won = f.res === side;
+      const finish = won && /^(ko|tko|sub)/i.test(f.method || '');
       x.last = f.date;
-      if (f.res === side) x.streak++;
-      else x.streak = 0; // derrota, empate ou NC quebra a sequência
+      x.streak = won ? x.streak + 1 : 0;
+      x.recent.push(won ? 1 : f.res === 'draw' || f.res === 'nc' ? 0.5 : 0);
+      if (x.recent.length > 5) x.recent.shift();
+      x.finishes5 = Math.max(0, x.finishes5 + (finish ? 1 : 0) - 0); // recalculado abaixo pelo recorte
+      if (f.date >= cut18) x.fights18++;
+      if (won && isTitle(f) && !/interim/i.test(f.tt || '')) x.titleWins++;
+      x._fin = [...(x._fin || []), finish ? 1 : 0].slice(-5);
+      x.finishes5 = x._fin.reduce((s, v) => s + v, 0);
     }
   }
+  for (const x of info.values()) {
+    x.wins5 = x.recent.reduce((s, v) => s + v, 0);
+    x.losses5 = x.recent.length - x.wins5;
+    delete x._fin;
+  }
   return info;
+}
+
+const logit = p => Math.log(clamp01(p) / (1 - clamp01(p)));
+const sigmoid = z => 1 / (1 + Math.exp(-z));
+function normal(rng) {
+  let u = 0, v = 0;
+  while (!u) u = rng();
+  while (!v) v = rng();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
 }
 
 export function simulateDivision(spec, targetYear, now = new Date()) {
   const D = S.urk?.divisions?.[spec.key];
   if (!D) return null;
+  const ros = rosterIndex();
+  const elig = id => eligibility(id, spec.key, ros);
 
-  const champ = D.champ?.id
-    ? { id: mid(D.champ.id), name: D.champ.name || S.F.get(mid(D.champ.id))?.name || '', rank: 0 }
+  const officialChamp = D.champ?.id
+    ? { id: mid(D.champ.id), name: D.champ.name || S.F.get(mid(D.champ.id))?.name || '',
+        rank: 0, next: cleanNext(D.champ.next) }
     : null;
-  const ranks = (D.ranks || [])
-    .filter(r => r?.id)
-    .slice(0, 6)
-    .map((r, i) => ({ id: mid(r.id), name: r.name || S.F.get(mid(r.id))?.name || '', rank: r.rank || i + 1 }));
-  const scheduled = scheduledTitles(spec.key, now, targetYear);
+  const allRanks = (D.ranks || []).filter(r => r?.id).map((r, i) => ({
+    id: mid(r.id), name: r.name || S.F.get(mid(r.id))?.name || '',
+    rank: r.rank || i + 1, next: cleanNext(r.next),
+  }));
+  const rankById = new Map(allRanks.map(r => [r.id, r]));
+  const nextById = new Map(allRanks.map(r => [r.id, r.next]));
+  if (officialChamp) nextById.set(officialChamp.id, officialChamp.next);
+
+  const excluded = [];
+  const addExcluded = (id, name, rank, e) => {
+    if (!id || excluded.some(x => x.id === id)) return;
+    excluded.push({ id, name: name || S.F.get(id)?.name || id, rank: rank ?? null,
+      status: e.status, rosterDiv: e.rosterDiv, reason: e.reason });
+  };
+
+  /* Campeão: se está ativo mas o roster já o colocou em outra divisão,
+     ele continua no prognóstico como incumbente transparente, com risco
+     alto de vacância/subida. Suspenso/dispensado/aposentado não recebe
+     massa: o cinturão é tratado como vago provável. */
+  let champ = null, champException = null;
+  if (officialChamp) {
+    const e = elig(officialChamp.id);
+    if (e.ok || e.status === 'active-other-division') {
+      champ = { ...officialChamp, ...e, source: 'champion', exception: !e.ok };
+      if (!e.ok) champException = e;
+    } else {
+      addExcluded(officialChamp.id, officialChamp.name, 0, e);
+    }
+  }
 
   const byId = new Map();
   const addCandidate = c => {
-    if (!c?.id) return;
+    if (!c?.id) return null;
     const old = byId.get(c.id);
-    if (!old) byId.set(c.id, { ...c });
-    else {
+    if (old) {
       if (!old.name && c.name) old.name = c.name;
       if (old.rank == null && c.rank != null) old.rank = c.rank;
+      if (!old.next && c.next) old.next = c.next;
+      return old;
     }
+    const e = c.exception ? c : elig(c.id);
+    if (!e.ok && !c.exception) return null;
+    const cand = { ...c, status: e.status, rosterDiv: e.rosterDiv, eligible: true };
+    byId.set(c.id, cand);
+    return cand;
   };
-  addCandidate(champ);
-  ranks.forEach(addCandidate);
-  scheduled.forEach(f => {
-    addCandidate({ id: f.a, name: f.aName, rank: null });
-    addCandidate({ id: f.b, name: f.bName, rank: null });
-  });
+
+  if (champ) addCandidate(champ);
+  for (const r of allRanks.filter(r => r.rank <= 10)) {
+    const e = elig(r.id);
+    if (e.ok) addCandidate({ ...r, source: 'official-top10' });
+    else addExcluded(r.id, r.name, r.rank, e);
+  }
+
+  /* WHR ativo da divisão fora do Top 10 oficial: é aqui que entra a
+     zebra com força de modelo que a fila protocolar escondia. */
+  const whrOf = id => {
+    const an = S.an?.fighters?.[id];
+    if (Number.isFinite(an?.whr_eff)) return an.whr_eff;
+    try {
+      const rm = getE('ALL').RM.get(id);
+      return rm ? rm.cur - physDecay(id).pen : null;
+    } catch { return null; }
+  };
+  const whrExtras = [];
+  const anFighters = S.an?.fighters ? Object.entries(S.an.fighters) : [];
+  for (const [rawId, an] of anFighters) {
+    const id = mid(rawId);
+    if (byId.has(id) || !Number.isFinite(an?.whr_eff) || (an.n || 0) < 3) continue;
+    if (an.last && monthsBetween(parseDay(an.last), now) > 30) continue;
+    const e = elig(id);
+    if (!e.ok) continue;
+    whrExtras.push({ id, whr: an.whr_eff, rank: rankById.get(id)?.rank ?? null,
+      name: S.F.get(id)?.name || rankById.get(id)?.name || id,
+      next: nextById.get(id) || '' });
+  }
+  whrExtras.sort((a, b) => b.whr - a.whr);
+  for (const x of whrExtras.slice(0, 6)) addCandidate({ ...x, source: 'whr' });
+
+  /* Lutas marcadas: título, eliminatória e caminho de contender.
+     Participante inelegível nunca é coroado; se a luta era relevante,
+     ele aparece na nota de excluídos e o elegível só ganha caminho. */
+  const rawScheduled = scheduledBouts(spec.key, now, targetYear);
+  const scheduled = [];
+  for (const f of rawScheduled) {
+    const ea = elig(f.a), eb = elig(f.b);
+    const ra = rankById.get(f.a)?.rank ?? null;
+    const rb = rankById.get(f.b)?.rank ?? null;
+    const champInvolved = !!champ && (f.a === champ.id || f.b === champ.id);
+    const officialChampInvolved = !!officialChamp && (f.a === officialChamp.id || f.b === officialChamp.id);
+    const contenderish =
+      (ra != null && rb != null && Math.min(ra, rb) <= 6 && Math.max(ra, rb) <= 12) ||
+      (ra != null && ra <= 3) || (rb != null && rb <= 3);
+    const relevant = f.titleFlag || champInvolved || officialChampInvolved || contenderish ||
+      (byId.has(f.a) && byId.has(f.b));
+    if (!relevant) continue;
+
+    for (const [id, name, rank, e] of [[f.a, f.aName, ra, ea], [f.b, f.bName, rb, eb]]) {
+      if (e.ok && (f.titleFlag || champInvolved || contenderish)) {
+        addCandidate({ id, name, rank, next: nextById.get(id) || '', source: 'scheduled' });
+      } else if (!e.ok && !(champ?.exception && id === champ.id)) {
+        addExcluded(id, name, rank, e);
+      }
+    }
+    const aIn = byId.has(f.a), bIn = byId.has(f.b);
+    if (!aIn && !bIn) continue;
+    const kind = (f.titleFlag || champInvolved) && aIn && bIn
+      ? 'title'
+      : aIn && bIn && contenderish ? 'eliminator' : 'contender';
+    scheduled.push({ ...f, kind, aEligible: ea.ok || f.a === champ?.id,
+      bEligible: eb.ok || f.b === champ?.id, aInPool: aIn, bInPool: bIn });
+  }
+
   const pool = [...byId.values()];
   if (!pool.length) return null;
-  for (const c of pool) c.name = S.F.get(c.id)?.name || c.name || c.id;
+  for (const c of pool) {
+    c.name = S.F.get(c.id)?.name || c.name || c.id;
+    c.next = cleanNext(c.next || nextById.get(c.id) || '');
+    c.injury = hasInjurySignal(c.next);
+    c.whr = Number.isFinite(c.whr) ? c.whr : whrOf(c.id);
+    const an = S.an?.fighters?.[c.id];
+    let pd = null;
+    try { pd = physDecay(c.id); } catch { pd = null; }
+    c.age = Number.isFinite(an?.age) ? an.age : pd?.age ?? null;
+    c.physPen = Number.isFinite(an?.phys_pen) ? an.phys_pen : pd?.pen ?? 0;
+    c.whrSd = Number.isFinite(an?.whr_sd) ? an.whr_sd : null;
+    c.scheduledSoon = scheduled.some(f => f.a === c.id || f.b === c.id);
+  }
+  const whrValues = pool.map(c => c.whr).filter(Number.isFinite).sort((a, b) => a - b);
+  const whrMedian = whrValues.length ? whrValues[Math.floor(whrValues.length / 2)] : 1900;
+  for (const c of pool) {
+    c.strength = Number.isFinite(c.whr) ? sigmoid((c.whr - whrMedian) / 180) : 0.5;
+  }
 
-  const activity = activityOf(pool.map(c => c.id));
+  if (champ) champ = byId.get(champ.id) || champ;
+  const activity = activityOf(pool.map(c => c.id), now);
   const cadence = titleCadence(spec.key, now);
   const end = new Date(targetYear, 11, 31, 23, 59, 59);
   const horizonYears = Math.max(0, (end - now) / (365.25 * DAY));
-
-  /* Primeira defesa não marcada só depois de uma recuperação mínima:
-     4 meses da última disputa marcada relevante, da última luta do
-     campeão ou da última disputa de cinturão da divisão (o que vier depois). */
   const champLast = champ ? activity.get(champ.id)?.last : null;
-  const recoveryBase = [
-    scheduled.at(-1)?.date,
-    champLast,
-    cadence.last,
-  ].filter(Boolean).map(parseDay).filter(Boolean).sort((a, b) => b - a)[0];
-  const earliestExtra = recoveryBase ? addMonths(recoveryBase, 4) : now;
+  const recoveryBase = [champLast, cadence.last].filter(Boolean)
+    .map(parseDay).filter(Boolean).sort((a, b) => b - a)[0];
+  const earliestExtra = recoveryBase ? addMonths(recoveryBase, 3.5) : now;
   const extraStart = earliestExtra > now ? earliestExtra : now;
   const extraYears = Math.max(0, (end - extraStart) / (365.25 * DAY));
   const effLambda = extraYears * cadence.rate;
 
-  const champInactiveMonths = champLast
-    ? monthsBetween(parseDay(champLast), now)
-    : 0;
-  const vacancyProb = champ
-    ? Math.min(0.35, (champInactiveMonths > 14 ? 0.12 : 0.04) * horizonYears)
-    : 0;
+  const champInactiveMonths = champLast ? monthsBetween(parseDay(champLast), now) : 0;
+  let vacancyProb = 0;
+  if (champ) {
+    let annual = 0.07;
+    if (champInactiveMonths > 18) annual = 0.28;
+    else if (champInactiveMonths > 12) annual = 0.16;
+    else if (champInactiveMonths > 9) annual = 0.10;
+    if (champ.injury) annual += 0.12;
+    if ((champ.age || 0) >= 38) annual += 0.06;
+    if (champException) annual = Math.max(annual, 0.35);
+    vacancyProb = Math.min(0.45, annual * horizonYears);
+  }
 
-  /* Matriz de probabilidades do pool: no máximo 9 candidatos (campeão +
-     Top 6 + 2 de uma disputa marcada fora do Top 6), 36 pares. */
+  /* Probabilidades de luta preguiçosas: pool largo sem pagar a matriz
+     inteira. Encolhe extremos e soma forma latente da temporada. */
   const P = new Map();
   const modelBest = new Map();
-  const winProb = (a, b) => {
+  const baseWinProb = (a, b) => {
     if (a === b) return 0.5;
     const k = `${a}|${b}`;
     if (P.has(k)) return P.get(k);
@@ -207,98 +402,159 @@ export function simulateDivision(spec, targetYear, now = new Date()) {
         if (o.best) modelBest.set(o.best, (modelBest.get(o.best) || 0) + 1);
       }
     } catch { p = 0.5; }
+    p = 0.5 + (p - 0.5) * 0.72; // zebra tem mais caminho que no papel
     P.set(k, p);
     P.set(`${b}|${a}`, 1 - p);
     return p;
   };
-  for (let i = 0; i < pool.length; i++) {
-    for (let j = i + 1; j < pool.length; j++) winProb(pool[i].id, pool[j].id);
-  }
-  const strength = new Map(pool.map(c => {
-    const others = pool.filter(x => x.id !== c.id);
-    return [c.id, others.length
-      ? others.reduce((s, x) => s + winProb(c.id, x.id), 0) / others.length
-      : 0.5];
-  }));
+  const seasonWinProb = (a, b, form) => sigmoid(
+    logit(baseWinProb(a, b)) + 0.45 * ((form.get(a) || 0) - (form.get(b) || 0)));
 
   const scheduledProb = new Map();
-  for (const f of scheduled) {
-    scheduledProb.set(f.a, Math.max(scheduledProb.get(f.a) || 0, winProb(f.a, f.b)));
-    scheduledProb.set(f.b, Math.max(scheduledProb.get(f.b) || 0, winProb(f.b, f.a)));
+  for (const f of scheduled.filter(x => x.aInPool && x.bInPool)) {
+    scheduledProb.set(f.a, Math.max(scheduledProb.get(f.a) || 0, baseWinProb(f.a, f.b)));
+    scheduledProb.set(f.b, Math.max(scheduledProb.get(f.b) || 0, baseWinProb(f.b, f.a)));
   }
 
-  const pickChallenger = (rng, cur, lastLoser, mandatory) => {
-    const cands = pool.filter(c => c.id !== cur);
-    if (!cands.length) return cur;
-    const weights = cands.map(c => {
-      let w = c.rank >= 1 && c.rank <= 6 ? RANK_W[c.rank - 1] : 0.035;
-      const act = activity.get(c.id);
-      const inactive = act?.last ? monthsBetween(parseDay(act.last), now) : 24;
-      if (inactive <= 9) w *= 1.15;
-      else if (inactive > 18) w *= 0.55;
-      w *= 1 + Math.min(0.30, 0.06 * (act?.streak || 0));
-      if (c.id === mandatory) w *= 3;
-      if (c.id === lastLoser) w *= 0.2;
-      return w;
-    });
-    const total = weights.reduce((s, x) => s + x, 0);
-    let r = rng() * total;
+  const baseWeight = (c, state) => {
+    let w = c.rank >= 1 && c.rank <= 10 ? RANK_W[c.rank - 1]
+      : c.source === 'whr' ? 5.0 : 3.4;
+    if (Number.isFinite(c.whr)) {
+      w *= Math.exp(Math.max(-0.75, Math.min(0.90, (c.whr - whrMedian) / 130)));
+    }
+    const act = activity.get(c.id);
+    const inactive = act?.last ? monthsBetween(parseDay(act.last), now) : 24;
+    if (inactive <= 6) w *= 1.28;
+    else if (inactive <= 12) w *= 1.10;
+    else if (inactive > 24) w *= 0.28;
+    else if (inactive > 18) w *= 0.48;
+    w *= 1 + Math.min(0.55, 0.13 * (act?.streak || 0));
+    w *= 1 + 0.07 * ((act?.wins5 || 0) - (act?.losses5 || 0));
+    w *= 1 + 0.08 * Math.min(3, act?.finishes5 || 0);
+    if ((act?.fights18 || 0) >= 3) w *= 1.12;
+    if (c.scheduledSoon) w *= 1.30;
+    if (c.injury) w *= 0.38;
+    if ((c.age || 99) < 30 && (act?.streak || 0) >= 2) w *= 1.12;
+    if ((c.age || 0) >= 38) w *= 0.82;
+    if ((c.physPen || 0) > 100) w *= 0.75;
+    w *= state.boost.get(c.id) || 1;
+    w *= Math.exp(0.35 * (state.appeal.get(c.id) || 0));
+    if (c.id === state.mandatory) w *= 2.6;
+    if (c.id === state.lastLoser) w *= 0.55; // revanche não é proibida
+    return Math.max(0.01, w);
+  };
+  const pickWeighted = (rng, cands, state) => {
+    if (!cands.length) return null;
+    const weights = cands.map(c => baseWeight(c, state));
+    let r = rng() * weights.reduce((s, x) => s + x, 0);
     for (let i = 0; i < cands.length; i++) {
       r -= weights[i];
       if (r <= 0) return cands[i].id;
     }
     return cands.at(-1).id;
   };
+  const pickChallenger = (rng, cur, state) =>
+    pickWeighted(rng, pool.filter(c => c.id !== cur), state);
+  const vacantBout = (rng, state, excludeId = null) => {
+    const cands = pool.filter(c => c.id !== excludeId);
+    const a = pickWeighted(rng, cands, state);
+    const b = pickWeighted(rng, cands.filter(c => c.id !== a), state);
+    if (!a || !b) return a;
+    const winner = rng() < seasonWinProb(a, b, state.form) ? a : b;
+    state.lastLoser = winner === a ? b : a;
+    state.boost.set(state.lastLoser, (state.boost.get(state.lastLoser) || 1) * 0.55);
+    return winner;
+  };
 
-  const stamp = `${S.meta?.updated || ''}|${S.urk?.released || ''}|${S.fg?.length || 0}|${JSON.stringify(S.P)}`;
-  const rng = rngFrom(hashSeed(`${stamp}|${targetYear}|${spec.key}`));
+  const stamp = `${S.meta?.updated || ''}|${S.urk?.released || ''}|${S.ros?.updated || ''}|${S.an?.generated || ''}|${S.fg?.length || 0}|${pool.map(c => c.id).join(',')}`;
+  const rng = rngFrom(hashSeed(`${stamp}|v2|${targetYear}|${spec.key}`));
   const counts = new Map();
   let vacantEnd = 0;
 
   for (let i = 0; i < N_SIM; i++) {
+    const form = new Map(), appeal = new Map();
+    for (const c of pool) {
+      const sd = Math.max(0.7, Math.min(1.4, (c.whrSd || 220) / 250));
+      form.set(c.id, normal(rng) * sd - (c.injury ? 0.45 : 0));
+      appeal.set(c.id, normal(rng));
+    }
+    const state = { form, appeal, boost: new Map(), mandatory: null, lastLoser: null };
     let cur = champ?.id || null;
-    let lastLoser = null;
-    let mandatory = null;
 
-    /* Todas as disputas já marcadas, em ordem. Se uma disputa marcada não
-       envolve o campeão linear (ex.: interino/eliminatória), o vencedor
-       vira desafiante obrigatório provável, mas não é coroado à força. */
-    for (const f of scheduled) {
-      const winner = rng() < winProb(f.a, f.b) ? f.a : f.b;
-      const loser = winner === f.a ? f.b : f.a;
-      if (!cur || cur === f.a || cur === f.b) {
-        cur = winner;
-        lastLoser = loser;
-        mandatory = null;
-      } else {
-        mandatory = winner;
+    /* Linha do tempo da temporada: lutas marcadas relevantes, defesas
+       extras como processo de Poisson e um possível evento de vacância. */
+    const events = scheduled.map(f => ({ date: parseDay(f.date), type: 'scheduled', fight: f }));
+    const defenseCount = samplePoisson(effLambda, rng);
+    for (let d = 0; d < defenseCount; d++) {
+      const t = extraStart.getTime() + rng() * Math.max(1, end - extraStart);
+      events.push({ date: new Date(t), type: 'defense' });
+    }
+    if (champ && rng() < vacancyProb) {
+      events.push({ date: new Date(now.getTime() + rng() * Math.max(1, end - now)), type: 'vacancy' });
+    }
+    events.sort((a, b) => a.date - b.date);
+
+    if (!cur && !scheduled.some(f => f.kind === 'title' && f.aInPool && f.bInPool)) {
+      cur = vacantBout(rng, state);
+    }
+
+    let lastTitleDate = recoveryBase || null;
+    for (const ev of events) {
+      if (ev.type === 'vacancy') {
+        if (cur && champ && cur === champ.id) {
+          cur = vacantBout(rng, state, champ.id);
+          state.mandatory = null;
+          lastTitleDate = ev.date;
+        }
+        continue;
       }
-    }
-
-    if (!cur && ranks.length >= 2) {
-      const [a, b] = [ranks[0].id, ranks[1].id];
-      cur = rng() < winProb(a, b) ? a : b;
-      lastLoser = cur === a ? b : a;
-    }
-
-    if (cur && champ && cur === champ.id && rng() < vacancyProb) {
-      const cands = ranks.filter(r => r.id !== cur).slice(0, 2);
-      if (cands.length === 2) {
-        cur = rng() < winProb(cands[0].id, cands[1].id) ? cands[0].id : cands[1].id;
-        lastLoser = null;
-        mandatory = null;
+      if (ev.type === 'defense') {
+        if (!cur) { cur = vacantBout(rng, state); lastTitleDate = ev.date; continue; }
+        if (lastTitleDate && monthsBetween(lastTitleDate, ev.date) < 3.5) {
+          const shifted = addMonths(lastTitleDate, 3.5);
+          if (shifted > end) continue;
+          ev.date = shifted;
+        }
+        const challenger = pickChallenger(rng, cur, state);
+        state.mandatory = null;
+        if (challenger && rng() < seasonWinProb(challenger, cur, form)) {
+          state.lastLoser = cur;
+          state.boost.set(cur, (state.boost.get(cur) || 1) * 0.62);
+          cur = challenger;
+        } else if (challenger) {
+          state.lastLoser = challenger;
+          state.boost.set(challenger, (state.boost.get(challenger) || 1) * 0.55);
+        }
+        lastTitleDate = ev.date;
+        continue;
       }
-    }
 
-    const defenses = samplePoisson(effLambda, rng);
-    for (let d = 0; d < defenses && cur; d++) {
-      const challenger = pickChallenger(rng, cur, lastLoser, mandatory);
-      mandatory = null;
-      if (rng() < winProb(challenger, cur)) {
-        lastLoser = cur;
-        cur = challenger;
-      } else {
-        lastLoser = challenger;
+      const f = ev.fight;
+      if (f.kind === 'title' && f.aInPool && f.bInPool) {
+        const winner = rng() < seasonWinProb(f.a, f.b, form) ? f.a : f.b;
+        const loser = winner === f.a ? f.b : f.a;
+        if (!cur || cur === f.a || cur === f.b) {
+          cur = winner;
+          state.lastLoser = loser;
+          state.mandatory = null;
+          state.boost.set(loser, (state.boost.get(loser) || 1) * 0.50);
+          lastTitleDate = ev.date;
+        } else {
+          state.mandatory = winner;
+          state.boost.set(winner, (state.boost.get(winner) || 1) * 2.4);
+          state.boost.set(loser, (state.boost.get(loser) || 1) * 0.42);
+        }
+      } else if (f.aInPool || f.bInPool) {
+        const winner = rng() < seasonWinProb(f.a, f.b, form) ? f.a : f.b;
+        const loser = winner === f.a ? f.b : f.a;
+        const winBoost = f.kind === 'eliminator' ? 2.45 : 1.70;
+        if (byId.has(winner) && winner !== cur) {
+          state.boost.set(winner, (state.boost.get(winner) || 1) * winBoost);
+          if (f.kind === 'eliminator') state.mandatory = winner;
+        }
+        if (byId.has(loser) && loser !== cur) {
+          state.boost.set(loser, (state.boost.get(loser) || 1) * 0.38);
+        }
       }
     }
 
@@ -310,38 +566,49 @@ export function simulateDivision(spec, targetYear, now = new Date()) {
     const bits = [];
     const act = activity.get(c.id);
     const inactive = act?.last ? monthsBetween(parseDay(act.last), now) : null;
+    const sp = scheduledProb.get(c.id);
+    const booked = scheduled.find(f => f.a === c.id || f.b === c.id);
     if (c.id === champ?.id) {
-      bits.push(T('current champion', 'campeão atual'));
-      if (inactive != null && inactive >= 12) {
-        bits.push(T(`inactive ${Math.round(inactive)} mo`, `inativo há ${Math.round(inactive)} meses`));
-      } else if (scheduled.some(f => f.a === c.id || f.b === c.id)) {
-        bits.push(T('title defense booked', 'defesa marcada'));
-      } else {
-        bits.push(T(`${numText(cadence.rate)} title bouts/yr`, `cadência de ${numText(cadence.rate)}/ano`));
-      }
+      bits.push(c.exception
+        ? T('champion, roster in another division', 'campeão, roster em outra divisão')
+        : T('current champion', 'campeão atual'));
+      if (c.injury) bits.push(T('injury signal raises vacancy risk', 'lesão eleva risco de vacância'));
+      else if (inactive != null && inactive >= 12) bits.push(T(`inactive ${Math.round(inactive)} mo`, `inativo há ${Math.round(inactive)} meses`));
+      else if (booked?.kind === 'title') bits.push(T('title defense booked', 'defesa marcada'));
+      else bits.push(T(`${numText(cadence.rate)} title bouts/yr`, `cadência de ${numText(cadence.rate)}/ano`));
+      if ((c.age || 0) >= 37) bits.push(T(`age ${Math.round(c.age)} + wear`, `${Math.round(c.age)} anos + desgaste`));
     } else {
-      if (c.rank) bits.push(T(`official #${c.rank}`, `#${c.rank} oficial`));
-      const sp = scheduledProb.get(c.id);
-      if (sp != null) {
+      if (booked?.kind === 'title' && sp != null) {
         bits.push(T(`${pctText(sp * 100)} in booked title bout`, `${pctText(sp * 100)} na disputa marcada`));
-      } else if ((act?.streak || 0) >= 3) {
+      } else if (booked?.kind === 'eliminator') {
+        bits.push(T('booked eliminator path', 'eliminatória marcada'));
+      } else if (c.source === 'whr' && Number.isFinite(c.whr)) {
+        bits.push(T(`WHR ${Math.round(c.whr)} outside official Top 10`, `WHR ${Math.round(c.whr)} fora do Top 10 oficial`));
+      } else if (c.rank) {
+        bits.push(T(`official #${c.rank}`, `#${c.rank} oficial`));
+      }
+      if ((act?.streak || 0) >= 3) {
         bits.push(T(`${act.streak}-win streak`, `sequência de ${act.streak} vitórias`));
-      } else {
-        bits.push(T(`${pctText(strength.get(c.id) * 100)} avg vs pool`, `${pctText(strength.get(c.id) * 100)} de força média no pool`));
+      } else if ((act?.wins5 || 0) >= 4) {
+        bits.push(T(`${numText(act.wins5, 0)} wins in last 5`, `${numText(act.wins5, 0)} vitórias nas últimas 5`));
+      } else if (c.strength >= 0.62) {
+        bits.push(T(`strong model path (${pctText(c.strength * 100)} WHR strength)`, `zebra forte: força WHR ${pctText(c.strength * 100)}`));
+      } else if (inactive != null && inactive <= 6 && (act?.fights18 || 0) >= 2) {
+        bits.push(T('active + momentum', 'atividade + momentum'));
       }
-      if (inactive != null && inactive >= 14 && bits.length < 3) {
-        bits.push(T(`inactive ${Math.round(inactive)} mo`, `inativo há ${Math.round(inactive)} meses`));
-      }
+      if (c.injury) bits.push(T('injury signal cuts path', 'lesão corta o caminho'));
+      else if (inactive != null && inactive >= 14) bits.push(T(`inactive ${Math.round(inactive)} mo`, `inativo há ${Math.round(inactive)} meses`));
+      else if (bits.length < 2) bits.push(T('roster confirmed in division', 'roster confirmado na divisão'));
     }
-    return bits.slice(0, 3).join(' · ');
+    return [...new Set(bits)].slice(0, 3).join(' · ');
   };
 
   const ranked = pool
     .map(c => ({
       ...c,
       pct: ((counts.get(c.id) || 0) / N_SIM) * 100,
-      strength: strength.get(c.id),
       streak: activity.get(c.id)?.streak || 0,
+      wins5: activity.get(c.id)?.wins5 || 0,
       last: activity.get(c.id)?.last || null,
       reason: reasonFor(c),
       photo: photoOf(c.id),
@@ -349,16 +616,24 @@ export function simulateDivision(spec, targetYear, now = new Date()) {
     .sort((a, b) => b.pct - a.pct || b.strength - a.strength);
 
   const champPct = champ ? (ranked.find(c => c.id === champ.id)?.pct || 0) : 0;
-  const relevantScheduled = scheduled.filter(f => !champ || f.a === champ.id || f.b === champ.id).length;
+  const scheduledTitles = scheduled.filter(f => f.kind === 'title');
+  const surprise = ranked.find(c => c.id !== champ?.id && (c.source === 'whr' || (c.rank || 99) > 6)) || null;
 
   return {
     ...spec,
     champ,
+    officialChamp,
+    champException,
     champPct,
     scheduled,
+    scheduledTitles,
+    excluded,
+    pool: ranked,
+    poolSize: ranked.length,
+    surprise,
     cadence: cadence.rate,
     cadenceCount: cadence.count,
-    expectedBouts: relevantScheduled + effLambda,
+    expectedBouts: scheduledTitles.length + effLambda,
     effLambda,
     vacancyProb: vacancyProb * 100,
     champInactiveMonths,
@@ -370,7 +645,7 @@ export function simulateDivision(spec, targetYear, now = new Date()) {
 }
 
 const forecastCacheKey = year =>
-  `${year}|${S.meta?.updated || ''}|${S.urk?.released || ''}|${S.fg?.length || 0}|${JSON.stringify(S.P)}|${S.pt}`;
+  `v2|${year}|${S.meta?.updated || ''}|${S.urk?.released || ''}|${S.ros?.updated || ''}|${S.an?.generated || ''}|${S.fg?.length || 0}|${JSON.stringify(S.P)}|${S.pt}`;
 
 export function forecastResults(year) {
   const key = forecastCacheKey(year);
@@ -381,40 +656,51 @@ export function forecastResults(year) {
   return cache.get(key);
 }
 
-export function forecastExportSpec(year, results) {
+export function forecastExportSpec(year, results, group = null) {
   const updated = S.urk?.released || S.meta?.updated?.slice(0, 10) || new Date().toISOString().slice(0, 10);
+  const filtered = group ? results.filter(r => r.group === group) : results;
+  const groupLabel = group === 'M' ? T("Men's", 'Masculino')
+    : group === 'F' ? T("Women's", 'Feminino') : '';
+  const excludedText = r => (r.excluded || []).length
+    ? r.excluded.map(x => `${x.name} (${x.reason})`).join('; ')
+    : '—';
   return {
     kind: 'forecast',
-    file: `prognostico-campeoes-${year}`,
-    title: T(`Year-End Champions — Dec 31, ${year}`, `Prognóstico de Campeões — 31/12/${year}`),
+    file: `prognostico-campeoes-${year}${group ? '-' + (group === 'M' ? 'masculino' : 'feminino') : ''}`,
+    title: T(
+      `Year-End Champions${groupLabel ? ' — ' + groupLabel : ''} — Dec 31, ${year}`,
+      `Prognóstico de Campeões${groupLabel ? ' — ' + groupLabel : ''} — 31/12/${year}`),
     sub: T(
-      `Official rankings ${updated} · 5,000 simulations per division · photo + statistical reason for each candidate`,
-      `Ranking oficial de ${updated} · 5.000 simulações por divisão · foto e motivo estatístico de cada candidato`),
+      `Roster-filtered pool · official rankings ${updated} · 5,000 simulations per division · photo + statistical reason`,
+      `Pool filtrado pelo roster · ranking oficial de ${updated} · 5.000 simulações por divisão · foto e motivo estatístico`),
     cols: [
       T('Division', 'Divisão'), T('Favorite', 'Favorito'), '%',
       T('Statistical reason', 'Motivo estatístico'),
       T('2nd candidate', '2º candidato'), '%', T('Reason', 'Motivo'),
       T('3rd candidate', '3º candidato'), '%', T('Reason', 'Motivo'),
       T('Champion retains', 'Campeão mantém'), T('Expected title bouts', 'Disputas esperadas'),
+      T('Excluded by roster/division', 'Excluídos por roster/divisão'),
     ],
-    rows: results.map(r => [
+    rows: filtered.map(r => [
       `${r.kg} kg · ${T(r.key, r.pt)}`,
       r.top[0]?.name || '—', r.top[0] ? pctText(r.top[0].pct) : '—', r.top[0]?.reason || '—',
       r.top[1]?.name || '—', r.top[1] ? pctText(r.top[1].pct) : '—', r.top[1]?.reason || '—',
       r.top[2]?.name || '—', r.top[2] ? pctText(r.top[2].pct) : '—', r.top[2]?.reason || '—',
       r.champ ? pctText(r.champPct) : T('vacant', 'vago'),
       numText(r.expectedBouts),
+      excludedText(r),
     ]),
-    forecast: results.map(r => ({
+    forecast: filtered.map(r => ({
       group: r.group,
       kg: r.kg,
       division: T(r.key, r.pt),
-      champName: r.champ?.name || T('Vacant', 'Vago'),
+      champName: r.champ?.name || r.officialChamp?.name || T('Vacant', 'Vago'),
       champPct: r.champPct,
       expectedBouts: r.expectedBouts,
       cadence: r.cadence,
+      excludedText: excludedText(r),
       scheduled: r.scheduled.map(f => ({
-        date: f.date, aName: f.aName, bName: f.bName,
+        date: f.date, aName: f.aName, bName: f.bName, kind: f.kind,
       })),
       candidates: r.top.map(c => ({
         name: c.name,
@@ -456,11 +742,16 @@ export function vForecast() {
 
     const results = forecastResults(year);
     XEXP.reg('forecast', () => forecastExportSpec(year, results));
+    XEXP.reg('forecast-m', () => forecastExportSpec(year, results, 'M'));
+    XEXP.reg('forecast-f', () => forecastExportSpec(year, results, 'F'));
 
     const expectedChanges = results.reduce((s, r) => s + (r.champ ? 1 - r.champPct / 100 : 1), 0);
     const safest = [...results].filter(r => r.champ).sort((a, b) => b.champPct - a.champPct)[0];
     const riskiest = [...results].filter(r => r.champ).sort((a, b) => a.champPct - b.champPct)[0];
     const booked = results.reduce((s, r) => s + r.scheduled.length, 0);
+    const excludedCount = results.reduce((s, r) => s + (r.excluded?.length || 0), 0);
+    const surprise = results.map(r => r.surprise ? { ...r.surprise, division: r } : null)
+      .filter(Boolean).sort((a, b) => b.pct - a.pct)[0];
 
     const candidateRow = (r, c, idx) => {
       const label = `${c.name}: ${pctText(c.pct)}. ${c.reason}`;
@@ -481,8 +772,10 @@ export function vForecast() {
 
     const divisionCard = r => {
       const fav = r.top[0];
+      const kindLabel = f => f.kind === 'title' ? T('Title', 'Cinturão')
+        : f.kind === 'eliminator' ? T('Eliminator', 'Eliminatória') : T('Contender path', 'Caminho de contender');
       const status = r.scheduled.length
-        ? r.scheduled.map(f => `${T('Booked', 'Marcada')}: ${esc(f.aName)} × ${esc(f.bName)} · ${fmt(f.date)}`).join('<br>')
+        ? r.scheduled.map(f => `${kindLabel(f)}: ${esc(f.aName)} × ${esc(f.bName)} · ${fmt(f.date)}`).join('<br>')
         : T(
             `No booked title bout · ~${numText(r.expectedBouts)} expected by Dec 31`,
             `Sem disputa marcada · ~${numText(r.expectedBouts)} esperadas até 31/12`);
@@ -507,6 +800,8 @@ export function vForecast() {
             : T('Belt currently vacant', 'Cinturão atualmente vago')}</span>
           <span>${T('Cadence', 'Cadência')}: <b>${numText(r.cadence)}/${T('yr', 'ano')}</b></span>
           ${r.othersPct >= 0.5 ? `<span>${T('Others', 'Outros')}: <b>${pctText(r.othersPct)}</b></span>` : ''}
+          <span>${T('Pool', 'Pool')}: <b>${r.poolSize}</b> ${T('roster-eligible', 'elegíveis no roster')}</span>
+          ${r.excluded?.length ? `<span class="fcst-excluded">${T('Excluded by roster/division', 'Excluídos por roster/divisão')}: ${r.excluded.map(x => `${esc(x.name)} (${esc(x.reason)})`).join('; ')}</span>` : ''}
         </footer>
       </article>`;
     };
@@ -521,13 +816,15 @@ export function vForecast() {
         <div>
           <h1>${T(`Year-End Champions (${year})`, `Prognóstico de Campeões — 31/12/${year}`)}</h1>
           <p class="fcst-lede">${T(
-            'Who is most likely to hold each belt on December 31 — with the statistical reason beside every photo.',
-            'Quem tem mais chance de estar com cada cinturão em 31 de dezembro — com o motivo estatístico ao lado de cada foto.')}</p>
+            'A bolder season simulation: roster-filtered pool, booked eliminators, momentum, injuries and upset paths — with the statistical reason beside every photo.',
+            'Simulação de temporada mais ousada: pool filtrado pelo roster, eliminatórias marcadas, momentum, lesões e caminho de zebra — com o motivo estatístico ao lado de cada foto.')}</p>
         </div>
         <div class="fcst-export card" aria-label="${esc(T('Export forecast', 'Exportar prognóstico'))}">
           <b>${T('Share this forecast', 'Compartilhar o prognóstico')}</b>
-          <span>${T('One tap generates a complete PNG with photos and reasons.', 'Um toque gera um PNG completo, com fotos e motivos.')}</span>
-          <span class="xbar" data-xk="forecast"></span>
+          <span>${T('Complete PNG, or Twitter-ready men/women PNGs with photos and reasons.', 'PNG completo ou PNGs de Twitter masculino/feminino, com fotos e motivos.')}</span>
+          <span class="fcst-export-row"><span>${T('Complete', 'Completo')}</span><span class="xbar" data-xk="forecast"></span></span>
+          <span class="fcst-export-row"><span>Twitter · ${T("Men's", 'Masculino')}</span><span class="xbar" data-xk="forecast-m" data-xonly="png" data-xlabel="PNG Twitter M"></span></span>
+          <span class="fcst-export-row"><span>Twitter · ${T("Women's", 'Feminino')}</span><span class="xbar" data-xk="forecast-f" data-xonly="png" data-xlabel="PNG Twitter F"></span></span>
         </div>
       </div>
 
@@ -547,14 +844,22 @@ export function vForecast() {
         <div class="card"><b>${numText(expectedChanges)}</b><span>${T('expected title changes', 'trocas de cinturão esperadas')}</span></div>
         <div class="card"><b>${safest ? pctText(safest.champPct) : '—'}</b><span>${T('safest champion', 'campeão mais seguro')}${safest ? `: ${esc(safest.champ.name)}` : ''}</span></div>
         <div class="card"><b>${riskiest ? pctText(riskiest.champPct) : '—'}</b><span>${T('champion most at risk', 'campeão mais ameaçado')}${riskiest ? `: ${esc(riskiest.champ.name)}` : ''}</span></div>
-        <div class="card"><b>${booked}</b><span>${T('booked title bouts in horizon', 'disputas marcadas no horizonte')}</span></div>
+        <div class="card"><b>${booked}</b><span>${T('booked relevant bouts in horizon', 'lutas relevantes marcadas no horizonte')}</span></div>
+        <div class="card"><b>${excludedCount}</b><span>${T('names cut by roster/division', 'nomes cortados por roster/divisão')}</span></div>
+        <div class="card"><b>${surprise ? pctText(surprise.pct) : '—'}</b><span>${T('biggest surprise path', 'maior caminho de zebra')}${surprise ? `: ${esc(surprise.name)} (${esc(T(surprise.division.key, surprise.division.pt))})` : ''}</span></div>
       </section>
 
       <details class="gloss fcst-method">
         <summary>${T('How this forecast works', 'Como este prognóstico é calculado')}</summary>
         <p>${T(
-          'Each division is simulated 5,000 times. Booked title bouts happen first; extra defenses follow a Poisson process using that division’s title-bout cadence over the last five years, after a four-month recovery window. Challengers are drawn mainly from the official Top 6, weighted by rank, recent activity and win streak. Fight probabilities come from the calibrated model selected by probs()/pbest() (WHR, Elo, Stats or Blend, including physical decay). A small vacancy risk rises when the champion has been inactive for over 14 months.',
-          'Cada divisão é simulada 5.000 vezes. As disputas já marcadas acontecem primeiro; as defesas extras seguem um processo de Poisson com a cadência de disputas da própria divisão nos últimos cinco anos, após uma janela mínima de recuperação de quatro meses. Os desafiantes saem principalmente do Top 6 oficial, com peso por ranking, atividade recente e sequência de vitórias. As probabilidades de luta vêm do modelo calibrado escolhido por probs()/pbest() (WHR, Elo, Stats ou Blend, incluindo desgaste físico). Um risco pequeno de vacância aumenta quando o campeão está inativo há mais de 14 meses.')}</p>
+          'Eligibility is hard: only active-roster fighters whose roster division matches the forecast division enter the pool. Suspended, released, retired, former-UFC and wrong-division names are cut, even if the official ranking still lists them. The pool is champion + eligible official Top 10 + up to six active WHR names outside the Top 10.',
+          'A elegibilidade é dura: só entra quem está ativo no roster e com roster_div igual à divisão do prognóstico. Suspenso, dispensado, aposentado, ex-UFC e quem mudou de divisão sai, mesmo se o ranking oficial ainda listar. O pool é campeão + Top 10 oficial elegível + até seis nomes ativos de WHR fora do Top 10.')}</p>
+        <p>${T(
+          'Each division is simulated 5,000 times as a season timeline. Booked title bouts, eliminators and contender paths happen on their dates; extra defenses follow a Poisson process using that division’s title-bout cadence over the last five years, after a 3.5-month recovery window. Title-shot weights are flattened — rank is a signal, not a queue — and move with WHR strength, win streak, last-five form, activity, booked fights, age/wear and injury signals in the official next field.',
+          'Cada divisão é simulada 5.000 vezes como linha do tempo de temporada. Disputas marcadas, eliminatórias e caminhos de contender acontecem nas datas; defesas extras seguem Poisson com a cadência de cinturão da divisão nos últimos cinco anos, após recuperação mínima de 3,5 meses. Os pesos de title shot são achatados — ranking é sinal, não fila — e mexem com força WHR, sequência, forma nas últimas cinco, atividade, luta marcada, idade/desgaste e sinal de lesão no campo next oficial.')}</p>
+        <p>${T(
+          'Fight probabilities come from probs()/pbest(), shrunk toward 50% and combined with latent season form, so upsets have a real path. Vacancy/weight-move risk starts at 7%/year and rises with champion inactivity, injury signal, age 38+ or roster-division mismatch. Rematches are penalized lightly, not banned.',
+          'As probabilidades de luta vêm de probs()/pbest(), encolhidas rumo a 50% e combinadas com forma latente da temporada, para a zebra ter caminho real. O risco de vacância/subida começa em 7%/ano e sobe com inatividade do campeão, sinal de lesão, idade 38+ ou divergência de roster/divisão. Revanche é penalizada leve, não proibida.')}</p>
         <p>${T(
           'Monte Carlo sampling error is at most about ±1.4 percentage points. This is a statistical forecast, not a guarantee: injuries, matchmaking and weight moves can change everything.',
           'O erro amostral do Monte Carlo é de no máximo cerca de ±1,4 ponto percentual. É um prognóstico estatístico, não uma garantia: lesões, matchmaking e subida de peso podem mudar tudo.')}</p>

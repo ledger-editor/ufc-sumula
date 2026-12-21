@@ -105,7 +105,7 @@ export const XEXP = window.XEXP = (function () {
       await Promise.all(divisions.flatMap(d => d.candidates.map(async c => {
         if (c.photo && !photos.has(c.photo)) photos.set(c.photo, await loadImg(c.photo));
       })));
-      const gap = 18, cardW = (IW - gap) / 2, cardH = 360, top = y;
+      const gap = 18, cardW = (IW - gap) / 2, cardH = 392, top = y;
       const drawAvatar = (x, img, name, X, Y, size) => {
         oct(x, X, Y, size, size, Math.round(size * .22));
         x.fillStyle = GD; x.fill();
@@ -132,8 +132,9 @@ export const XEXP = window.XEXP = (function () {
           x.textAlign = 'left'; x.fillStyle = GD; x.font = `800 20px ${FD}`;
           x.fillText(trunc(x, `${d.kg} KG · ${String(d.division).toUpperCase()}`, cardW - 118), X0 + 18, yy + 34);
           x.fillStyle = MU; x.font = `600 17px ${FB}`;
+          const kind = f => f.kind === 'title' ? T('Title', 'Cinturão') : f.kind === 'eliminator' ? T('Eliminator', 'Eliminatória') : T('Contender', 'Contender');
           const sched = d.scheduled && d.scheduled.length
-            ? `${T('Booked', 'Marcada')}: ${d.scheduled.map(f => `${f.aName} × ${f.bName} · ${f.date}`).join(' | ')}`
+            ? d.scheduled.map(f => `${kind(f)}: ${f.aName} × ${f.bName} · ${f.date}`).join(' | ')
             : T(`No booked title bout · ~${d.expectedBouts.toFixed(1)} expected`, `Sem disputa marcada · ~${String(d.expectedBouts.toFixed(1)).replace('.', ',')} esperadas`);
           wrapT(x, sched, cardW - 36).slice(0, 2).forEach((l, i) => x.fillText(l, X0 + 18, yy + 59 + i * 21));
           x.textAlign = 'right'; x.fillStyle = GD; x.font = `900 34px ${FD}`;
@@ -157,6 +158,11 @@ export const XEXP = window.XEXP = (function () {
 
           x.textAlign = 'left'; x.fillStyle = MU; x.font = `600 16px ${FB}`;
           const foot = `${T('Champion retains', 'Campeão mantém')}: ${d.champPct.toFixed(1).replace('.', S.pt ? ',' : '.')}% · ${T('Cadence', 'Cadência')}: ${d.cadence.toFixed(1).replace('.', S.pt ? ',' : '.')}/${T('yr', 'ano')}${d.othersPct >= .5 ? ` · ${T('Others', 'Outros')}: ${d.othersPct.toFixed(1).replace('.', S.pt ? ',' : '.')}%` : ''}`;
+          if (d.excludedText && d.excludedText !== '—') {
+            x.fillStyle = LOSS; x.font = `600 15px ${FB}`;
+            x.fillText(trunc(x, `${T('Cut by roster', 'Corte roster')}: ${d.excludedText}`, cardW - 36), X0 + 18, yy + cardH - 38);
+            x.fillStyle = MU; x.font = `600 16px ${FB}`;
+          }
           x.fillText(trunc(x, foot, cardW - 36), X0 + 18, yy + cardH - 16);
         });
       });
@@ -188,7 +194,12 @@ export const XEXP = window.XEXP = (function () {
   async function copy(t) { try { await navigator.clipboard.writeText(t); return true; } catch (e) { const a = document.createElement('textarea'); a.value = t; document.body.appendChild(a); a.select(); let ok = false; try { ok = document.execCommand('copy'); } catch (_) {} a.remove(); return ok; } }
 
   /* ---------- barra de botões ---------- */
-  const btns = () => `<button type="button" data-xe="png" title="Exportar PNG">PNG</button><button type="button" data-xe="csv" title="Exportar CSV">CSV</button><button type="button" data-xe="copy" title="${T('Copy as text', 'Copiar como texto')}">${T('Copy', 'Copiar')}</button>`;
+  const btns = holder => {
+    const pngLabel = holder?.dataset?.xlabel || 'PNG';
+    const pngBtn = `<button type="button" data-xe="png" title="Exportar PNG">${pngLabel}</button>`;
+    if (holder?.dataset?.xonly === 'png') return pngBtn;
+    return `${pngBtn}<button type="button" data-xe="csv" title="Exportar CSV">CSV</button><button type="button" data-xe="copy" title="${T('Copy as text', 'Copiar como texto')}">${T('Copy', 'Copiar')}</button>`;
+  };
   async function build(holder) {
     const k = holder.dataset.xk;
     if (k && k.startsWith('el:')) { const el = document.querySelector(k.slice(3)); return el ? fromEl(el, holder.dataset.xt) : null; }
@@ -206,12 +217,12 @@ export const XEXP = window.XEXP = (function () {
   }
   function attach() {
     const m = document.getElementById('m'); if (!m) return;
-    m.querySelectorAll('.xbar[data-xk]').forEach(h => { if (!h.dataset.done) { h.innerHTML = btns(); h.dataset.done = '1'; } });
+    m.querySelectorAll('.xbar[data-xk]').forEach(h => { if (!h.dataset.done) { h.innerHTML = btns(h); h.dataset.done = '1'; } });
     m.querySelectorAll('h2').forEach(h => { if (h.querySelector('.xbar') || h.closest('summary')) return; const b = document.createElement('span'); b.className = 'xbar'; b.innerHTML = btns(); h.classList.add('xh'); h.appendChild(b); });
     m.querySelectorAll('div,section').forEach(c => {   // listas de ranking: 3+ cards .rk como filhos diretos
       if (c.dataset.xl || c.closest('details') || m.querySelector('h1 .xbar[data-xk]')) return; const rk = [...c.children].filter(x => x.classList && x.classList.contains('rk'));
       if (rk.length < 3) return; c.dataset.xl = '1'; const prev = c.previousElementSibling; if (prev && prev.querySelector && prev.querySelector('.xbar')) return;
-      const b = document.createElement('div'); b.className = 'xrow'; const s = document.createElement('span'); s.className = 'xbar'; s.dataset.done = '1'; s.dataset.xt = (m.querySelector('h1') ? clean(m.querySelector('h1').textContent) : 'Ranking'); s.innerHTML = btns(); s._src = c; b.appendChild(s); c.parentNode.insertBefore(b, c);
+      const b = document.createElement('div'); b.className = 'xrow'; const s = document.createElement('span'); s.className = 'xbar'; s.dataset.done = '1'; s.dataset.xt = (m.querySelector('h1') ? clean(m.querySelector('h1').textContent) : 'Ranking'); s.innerHTML = btns(s); s._src = c; b.appendChild(s); c.parentNode.insertBefore(b, c);
     });
   }
   let started = false;

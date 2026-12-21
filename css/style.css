@@ -493,7 +493,10 @@ details.gloss summary{cursor:pointer;color:var(--gd);font-weight:600;min-height:
 .fcst-export{display:grid;gap:.35rem;padding:.9rem 1rem;margin:0;border-left:3px solid var(--gd)}
 .fcst-export b{font:700 1rem var(--d);letter-spacing:.05em;text-transform:uppercase}
 .fcst-export span{color:var(--mu);font-size:.86rem}
-.fcst-export .xbar{margin:.35rem 0 0}
+.fcst-export .xbar{margin:0}
+.fcst-export-row{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem .7rem}
+.fcst-export-row>span:first-child{min-width:9.5rem;color:var(--tx);font-weight:700}
+.fcst-excluded{flex-basis:100%;color:var(--loss)}
 .fcst-export .xbar button{min-height:44px;padding:.55rem .9rem;font-size:.82rem;color:var(--tx)}
 .fcst-export .xbar button[data-xe="png"]{background:linear-gradient(180deg,var(--gd2),var(--gd));color:var(--ink-on-gd);border-color:var(--gd);font-weight:800}
 .fcst-loading{display:grid;gap:.35rem;padding:1rem;border-left:3px solid var(--gd)}
@@ -537,7 +540,7 @@ details.gloss summary{cursor:pointer;color:var(--gd);font-weight:600;min-height:
 .fcst-source{margin-top:1rem}
 @media(min-width:700px){
   .fcst-hero{grid-template-columns:minmax(0,1fr) minmax(16rem,.55fr);align-items:start}
-  .fcst-summary{grid-template-columns:repeat(4,minmax(0,1fr))}
+  .fcst-summary{grid-template-columns:repeat(3,minmax(0,1fr))}
   .fcst-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 @media(max-width:430px){
